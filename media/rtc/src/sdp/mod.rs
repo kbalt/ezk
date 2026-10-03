@@ -20,6 +20,7 @@ use crate::{
         event::MediaRemoved,
         local_media::{ChosenCodec, LocalMedia},
         media::MediaSsrcs,
+        transport::remote_ice_credentials,
     },
     ssl::DtlsContext,
 };
@@ -29,8 +30,8 @@ use ice::{Component, IceAgent, IceCredentials, ReceivedPkt};
 use rtcp_types::Compound;
 use sdp_types::{
     Connection, Fingerprint, FingerprintAlgorithm, Fmtp, Group, IceCandidate, IceOptions,
-    IcePassword, IceUsernameFragment, MediaDescription, MsId, Origin, Rtcp, RtcpFeedback,
-    RtcpFeedbackKind, RtcpFeedbackPt, RtpMap, Time, TransportProtocol, UnknownAttribute,
+    MediaDescription, MsId, Origin, Rtcp, RtcpFeedback, RtcpFeedbackKind, RtcpFeedbackPt, RtpMap,
+    Time, TransportProtocol, UnknownAttribute,
 };
 use slotmap::{SlotMap, new_key_type};
 use std::{
@@ -148,6 +149,7 @@ enum PendingChange {
     AddMedia(PendingMedia),
     RemoveMedia(MediaId),
     ChangeDirection(MediaId, Direction),
+    RestartIce,
 }
 
 /// Some additional information to create a SDP answer. Must be passed into [`SdpSession::create_sdp_answer`].
@@ -167,6 +169,7 @@ enum SdpResponseEntry {
 struct OfferPlan {
     entries: Vec<OfferPlanEntry>,
     new_transports: Vec<NewTransport>,
+    ice_updates: HashMap<EstablishedTransportId, IceUpdate>,
 }
 
 /// Change an m-line of a remote offer makes to the session
@@ -196,17 +199,11 @@ impl OfferPlan {
     }
 }
 
-/// Transport created for a remote offer
-struct NewTransport {
-    transport: RtpTransport,
-    rtp_session: RtpSession,
-    initial_remote_ice_candidates: Vec<IceCandidate>,
-}
-
 /// Changes to the session that accept a remote answer
 struct AnswerPlan {
     entries: Vec<AnswerPlanEntry>,
     answered_transports: Vec<AnsweredTransport>,
+    ice_updates: HashMap<EstablishedTransportId, IceUpdate>,
 }
 
 /// Change an m-line of a remote answer makes to the session
@@ -246,6 +243,31 @@ enum PlannedTransport {
     Established(EstablishedTransportId),
     /// Index into the transports the plan creates
     New(usize),
+}
+
+/// Transport created for a remote offer
+struct NewTransport {
+    transport: RtpTransport,
+    rtp_session: RtpSession,
+    initial_remote_ice_candidates: Vec<IceCandidate>,
+}
+
+#[derive(Default)]
+struct IceUpdate {
+    remote_credentials: RemoteIceCredentialsChange,
+    /// New candidates to add
+    candidates: Vec<IceCandidate>,
+}
+
+#[derive(Default)]
+enum RemoteIceCredentialsChange {
+    /// Only candidates are added
+    #[default]
+    Unchanged,
+    /// The peer restarted ICE
+    Restart(IceCredentials),
+    /// The ICE agent has no remote credentials, e.g. after ICE was restarted locally
+    Set(IceCredentials),
 }
 
 impl SdpSession {
@@ -521,6 +543,45 @@ impl SdpSession {
         }
     }
 
+    /// Restart ICE on all transports with the next SDP offer
+    ///
+    /// The offer created by the next call to [`create_sdp_offer`](Self::create_sdp_offer) contains new ICE credentials
+    ///
+    /// Media continues to be sent on the candidate pairs in use until ICE has selected new ones
+    ///
+    /// A restart is required to recover from a failed ICE connection, e.g. after the network changed.
+    pub fn restart_ice(&mut self) {
+        let uses_ice = self
+            .transports
+            .values()
+            .any(|t| matches!(t.transport.connectivity(), Connectivity::Ice(..)));
+
+        let already_pending = self
+            .pending_changes
+            .iter()
+            .any(|c| matches!(c, PendingChange::RestartIce));
+
+        if uses_ice && !already_pending {
+            self.pending_changes.push(PendingChange::RestartIce);
+        }
+    }
+
+    fn restart_ice_agents(&mut self) {
+        self.ice_credentials = IceCredentials::random();
+
+        for transport in self.transports.values_mut() {
+            if let Connectivity::Ice(ice_agent) = transport.transport.connectivity_mut() {
+                ice_agent.restart(self.ice_credentials.clone());
+            }
+        }
+
+        for transport in self.offered_transports.values_mut() {
+            if let Some(ice_agent) = transport.ice_agent() {
+                ice_agent.restart(self.ice_credentials.clone());
+            }
+        }
+    }
+
     /// Returns if any media has been added
     pub fn has_media(&self) -> bool {
         let has_pending_media = self
@@ -608,6 +669,7 @@ impl SdpSession {
         let mut plan = OfferPlan {
             entries: vec![],
             new_transports: vec![],
+            ice_updates: HashMap::new(),
         };
 
         for (mline, remote_media_desc) in offer.media_descriptions.iter().enumerate() {
@@ -620,10 +682,21 @@ impl SdpSession {
             });
 
             if let Some(position) = matched_position {
+                let transport_id = self.media[position].transport_id;
+                let transport = &self.transports[transport_id];
+                check_ice_update(
+                    offer,
+                    remote_media_desc,
+                    transport_id,
+                    transport,
+                    &mut plan.ice_updates,
+                );
+
                 plan.entries.push(OfferPlanEntry::Matched {
                     position,
                     direction: requested_direction,
                 });
+
                 continue;
             }
 
@@ -676,6 +749,8 @@ impl SdpSession {
             }));
         }
 
+        self.apply_ice_updates(plan.ice_updates, true);
+
         let mut active_media: Vec<Option<Media>> =
             take(&mut self.media).into_iter().map(Some).collect();
         let mut new_state = vec![];
@@ -692,6 +767,7 @@ impl SdpSession {
                         .expect("plans match an active media at most once");
 
                     change_media_direction(&mut self.events, &mut media, direction);
+
                     response.push(SdpResponseEntry::Active(media.id));
                     new_state.push(media);
                 }
@@ -809,6 +885,61 @@ impl SdpSession {
         self.remove_unused_transports();
 
         SdpAnswerState(response)
+    }
+
+    fn apply_ice_updates(
+        &mut self,
+        ice_updates: HashMap<EstablishedTransportId, IceUpdate>,
+        allow_new_local_credentials: bool,
+    ) {
+        let mut new_local_ice_credentials = None;
+
+        for (transport_id, ice_update) in ice_updates {
+            let transport = &mut self.transports[transport_id];
+            let rtcp_mux = transport.transport.rtcp_mux();
+            let Connectivity::Ice(ice_agent) = transport.transport.connectivity_mut() else {
+                // TODO: unreachable
+                continue;
+            };
+
+            match ice_update.remote_credentials {
+                RemoteIceCredentialsChange::Unchanged => {
+                    for candidate in ice_update.candidates {
+                        ice_agent.add_remote_candidate(&candidate);
+                    }
+                }
+                RemoteIceCredentialsChange::Restart(remote_ice_credentials) => {
+                    let local_ice_credentials = if allow_new_local_credentials {
+                        new_local_ice_credentials
+                            .get_or_insert_with(IceCredentials::random)
+                            .clone()
+                    } else {
+                        ice_agent.credentials().clone()
+                    };
+
+                    ice_agent.restart(local_ice_credentials);
+
+                    ice_agent.set_remote_data(
+                        remote_ice_credentials,
+                        &ice_update.candidates,
+                        rtcp_mux,
+                    );
+                    transport.initial_remote_ice_candidates = ice_update.candidates;
+                }
+                RemoteIceCredentialsChange::Set(remote_ice_credentials) => {
+                    ice_agent.set_remote_data(
+                        remote_ice_credentials,
+                        &ice_update.candidates,
+                        rtcp_mux,
+                    );
+                    transport.initial_remote_ice_candidates = ice_update.candidates;
+                }
+            }
+        }
+
+        if let Some(restart_credentials) = new_local_ice_credentials {
+            self.ice_credentials = restart_credentials;
+        }
     }
 
     /// Get the transport for the given media description of an offer, or plan to create one
@@ -977,6 +1108,7 @@ impl SdpSession {
         let mut plan = AnswerPlan {
             entries: vec![],
             answered_transports: vec![],
+            ice_updates: HashMap::new(),
         };
 
         for (mline, remote_media_desc) in answer.media_descriptions.iter().enumerate() {
@@ -998,6 +1130,15 @@ impl SdpSession {
             });
 
             if let Some(media) = matched_media {
+                let transport = &self.transports[media.transport_id];
+                check_ice_update(
+                    answer,
+                    remote_media_desc,
+                    media.transport_id,
+                    transport,
+                    &mut plan.ice_updates,
+                );
+
                 plan.entries.push(AnswerPlanEntry::Matched {
                     media_id: media.id,
                     direction: requested_direction,
@@ -1086,6 +1227,8 @@ impl SdpSession {
 
     /// Apply the changes [`plan_answer`](Self::plan_answer) planned for `answer`
     fn apply_answer_plan(&mut self, answer: &SessionDescription, plan: AnswerPlan) {
+        self.apply_ice_updates(plan.ice_updates, false);
+
         // Backlog of already received RTP/RTCP packets per transport before the setup was complete
         // Will be handled at the end of SDP answer processing
         let mut backlog_of_early_received_rtp_or_rtcp = HashMap::new();
@@ -1438,6 +1581,14 @@ impl SdpSession {
 
         self.offered_changes = take(&mut self.pending_changes);
 
+        if self
+            .offered_changes
+            .iter()
+            .any(|change| matches!(change, PendingChange::RestartIce))
+        {
+            self.restart_ice_agents();
+        }
+
         let mut media_descriptions = vec![];
 
         // Put the current media sessions in the offer
@@ -1447,7 +1598,7 @@ impl SdpSession {
             // Apply requested changes
             for change in &self.offered_changes {
                 match change {
-                    PendingChange::AddMedia(..) => {}
+                    PendingChange::AddMedia(..) | PendingChange::RestartIce => {}
                     PendingChange::RemoveMedia(media_id) => {
                         if media.id == *media_id {
                             continue 'outer;
@@ -1656,23 +1807,23 @@ impl SdpSession {
     }
 
     fn decorate_session_desc(&mut self, sess_desc: &mut SessionDescription) {
-        let use_ice = self
-            .transports
-            .values()
-            .any(|e| matches!(e.transport.connectivity(), Connectivity::Ice(..)))
-            || self
-                .offered_transports
-                .values_mut()
-                .any(|t| t.ice_agent().is_some());
+        // ICE credentials are put on the session level, unless the transports use different ones (e.g. after the peer
+        // restarted ICE on one of them)
+        let mut ice_credentials = sess_desc
+            .media_descriptions
+            .iter()
+            .filter_map(|desc| desc.ice_ufrag.as_ref().zip(desc.ice_pwd.as_ref()));
 
-        if use_ice {
-            sess_desc.ice_ufrag = Some(IceUsernameFragment {
-                ufrag: self.ice_credentials.ufrag.clone().into(),
-            });
+        if let Some((ufrag, pwd)) = ice_credentials.next()
+            && ice_credentials.all(|(u, p)| u.ufrag == ufrag.ufrag && p.pwd == pwd.pwd)
+        {
+            sess_desc.ice_ufrag = Some(ufrag.clone());
+            sess_desc.ice_pwd = Some(pwd.clone());
 
-            sess_desc.ice_pwd = Some(IcePassword {
-                pwd: self.ice_credentials.pwd.clone().into(),
-            });
+            for media_desc in &mut sess_desc.media_descriptions {
+                media_desc.ice_ufrag = None;
+                media_desc.ice_pwd = None;
+            }
         }
 
         let use_dtls = self
@@ -2357,6 +2508,40 @@ impl SdpSession {
             .map(|t| t.transport.connection_state())
             .min()
     }
+}
+
+fn check_ice_update(
+    session_desc: &SessionDescription,
+    remote_media_desc: &MediaDescription,
+    transport_id: EstablishedTransportId,
+    transport: &EstablishedTransport,
+    ice_updates: &mut HashMap<EstablishedTransportId, IceUpdate>,
+) {
+    let Connectivity::Ice(ice_agent) = transport.transport.connectivity() else {
+        return;
+    };
+
+    let Some(remote_ice_credentials) = remote_ice_credentials(session_desc, remote_media_desc)
+    else {
+        return;
+    };
+
+    let ice_update = ice_updates.entry(transport_id).or_default();
+
+    match ice_agent.remote_credentials() {
+        Some(current) if *current == remote_ice_credentials => {}
+        Some(_) => {
+            ice_update.remote_credentials =
+                RemoteIceCredentialsChange::Restart(remote_ice_credentials);
+        }
+        None => {
+            ice_update.remote_credentials = RemoteIceCredentialsChange::Set(remote_ice_credentials);
+        }
+    }
+
+    ice_update
+        .candidates
+        .extend(remote_media_desc.ice_candidates.iter().cloned());
 }
 
 /// Set the direction of `media`, reporting a change as [`SdpSessionEvent::MediaChanged`]

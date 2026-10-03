@@ -12,7 +12,8 @@ use ice::{IceAgent, IceCredentials, ReceivedPkt};
 use resolve::resolve_rtp_and_rtcp_address;
 use sdes_srtp::{SdesSrtpNegotiationError, SdesSrtpOffer};
 use sdp_types::{
-    FingerprintAlgorithm, MediaDescription, SessionDescription, Setup, TransportProtocol,
+    FingerprintAlgorithm, IcePassword, IceUsernameFragment, MediaDescription, SessionDescription,
+    Setup, TransportProtocol,
 };
 use std::{
     collections::VecDeque,
@@ -152,6 +153,7 @@ impl OfferedTransport {
         }
 
         if let Some(ice_agent) = &self.ice_agent {
+            set_ice_credentials(desc, ice_agent.credentials());
             desc.ice_candidates.extend(ice_agent.ice_candidates());
             desc.ice_end_of_candidates = true;
         }
@@ -164,31 +166,18 @@ impl OfferedTransport {
         remote_session_desc: &SessionDescription,
         remote_media_desc: &MediaDescription,
     ) -> Result<NegotiatedAnswer, TransportCreateError> {
-        let ice_ufrag = remote_session_desc
-            .ice_ufrag
-            .as_ref()
-            .or(remote_media_desc.ice_ufrag.as_ref());
+        let connectivity = if self.ice_agent.is_some()
+            && let Some(remote_ice_credentials) =
+                remote_ice_credentials(remote_session_desc, remote_media_desc)
+        {
+            AnsweredConnectivity::Ice(remote_ice_credentials)
+        } else {
+            let (remote_rtp_address, remote_rtcp_address) =
+                resolve_rtp_and_rtcp_address(remote_session_desc, remote_media_desc)?;
 
-        let ice_pwd = remote_session_desc
-            .ice_pwd
-            .as_ref()
-            .or(remote_media_desc.ice_pwd.as_ref());
-
-        let connectivity = match ice_ufrag.zip(ice_pwd) {
-            Some((ufrag, pwd)) if self.ice_agent.is_some() => {
-                AnsweredConnectivity::Ice(IceCredentials {
-                    ufrag: ufrag.ufrag.to_string(),
-                    pwd: pwd.pwd.to_string(),
-                })
-            }
-            _ => {
-                let (remote_rtp_address, remote_rtcp_address) =
-                    resolve_rtp_and_rtcp_address(remote_session_desc, remote_media_desc)?;
-
-                AnsweredConnectivity::Static {
-                    remote_rtp_address,
-                    remote_rtcp_address,
-                }
+            AnsweredConnectivity::Static {
+                remote_rtp_address,
+                remote_rtcp_address,
             }
         };
 
@@ -309,7 +298,7 @@ impl OfferedTransport {
     pub(crate) fn pop_event(&mut self) -> Option<RtpTransportEvent> {
         self.ice_agent()
             .and_then(|ice_agent| ice_agent.pop_event())
-            .and_then(ice_to_transport_event)
+            .map(ice_to_transport_event)
     }
 
     pub(crate) fn receive(&mut self, now: Instant, pkt: ReceivedPkt) {
@@ -337,6 +326,36 @@ fn peer_supports_cryptex(session_desc: &SessionDescription, media_desc: &MediaDe
     session_desc.cryptex || media_desc.cryptex
 }
 
+pub(super) fn remote_ice_credentials(
+    session_desc: &SessionDescription,
+    media_desc: &MediaDescription,
+) -> Option<IceCredentials> {
+    let ufrag = media_desc
+        .ice_ufrag
+        .as_ref()
+        .or(session_desc.ice_ufrag.as_ref())?;
+
+    let pwd = media_desc
+        .ice_pwd
+        .as_ref()
+        .or(session_desc.ice_pwd.as_ref())?;
+
+    Some(IceCredentials {
+        ufrag: ufrag.ufrag.to_string(),
+        pwd: pwd.pwd.to_string(),
+    })
+}
+
+fn set_ice_credentials(media_desc: &mut MediaDescription, credentials: &IceCredentials) {
+    media_desc.ice_ufrag = Some(IceUsernameFragment {
+        ufrag: credentials.ufrag.clone().into(),
+    });
+
+    media_desc.ice_pwd = Some(IcePassword {
+        pwd: credentials.pwd.clone().into(),
+    });
+}
+
 pub(super) fn create_from_offer(
     dtls_context: &DtlsContext,
     ice_credentials: &IceCredentials,
@@ -345,48 +364,36 @@ pub(super) fn create_from_offer(
     session_desc: &SessionDescription,
     media_desc: &MediaDescription,
 ) -> Result<RtpTransport, TransportCreateError> {
-    let ice_ufrag = session_desc
-        .ice_ufrag
-        .as_ref()
-        .or(media_desc.ice_ufrag.as_ref());
+    let connectivity =
+        if let Some(remote_ice_credentials) = remote_ice_credentials(session_desc, media_desc) {
+            // The answerer is controlled, unless the offerer is a lite implementation
+            let is_controlling = session_desc.ice_lite;
 
-    let ice_pwd = session_desc
-        .ice_pwd
-        .as_ref()
-        .or(media_desc.ice_pwd.as_ref());
+            let mut ice_agent = IceAgent::new_from_answer(
+                ice_credentials.clone(),
+                remote_ice_credentials,
+                is_controlling,
+                media_desc.rtcp_mux,
+            );
 
-    let connectivity = if let Some((ufrag, pwd)) = ice_ufrag.zip(ice_pwd) {
-        // The answerer is controlled, unless the offerer is a lite implementation
-        let is_controlling = session_desc.ice_lite;
+            for server in stun_servers {
+                ice_agent.add_stun_server(*server);
+            }
 
-        let mut ice_agent = IceAgent::new_from_answer(
-            ice_credentials.clone(),
-            IceCredentials {
-                ufrag: ufrag.ufrag.to_string(),
-                pwd: pwd.pwd.to_string(),
-            },
-            is_controlling,
-            media_desc.rtcp_mux,
-        );
+            for candidate in &media_desc.ice_candidates {
+                ice_agent.add_remote_candidate(candidate);
+            }
 
-        for server in stun_servers {
-            ice_agent.add_stun_server(*server);
-        }
+            Connectivity::Ice(ice_agent)
+        } else {
+            let (remote_rtp_address, remote_rtcp_address) =
+                resolve_rtp_and_rtcp_address(session_desc, media_desc)?;
 
-        for candidate in &media_desc.ice_candidates {
-            ice_agent.add_remote_candidate(candidate);
-        }
-
-        Connectivity::Ice(ice_agent)
-    } else {
-        let (remote_rtp_address, remote_rtcp_address) =
-            resolve_rtp_and_rtcp_address(session_desc, media_desc)?;
-
-        Connectivity::Static {
-            remote_rtp_address,
-            remote_rtcp_address,
-        }
-    };
+            Connectivity::Static {
+                remote_rtp_address,
+                remote_rtcp_address,
+            }
+        };
 
     let extension_ids = RtpExtensionIds::from_sdp(session_desc, media_desc);
 
@@ -463,6 +470,7 @@ pub(super) fn populate_desc(transport: &RtpTransport, media_desc: &mut MediaDesc
     }
 
     if let Connectivity::Ice(ice_agent) = &transport.connectivity() {
+        set_ice_credentials(media_desc, ice_agent.credentials());
         media_desc.ice_candidates.extend(ice_agent.ice_candidates());
         media_desc.ice_end_of_candidates = true;
     }
