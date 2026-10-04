@@ -39,6 +39,8 @@ pub enum TransportCreateError {
     Resolve(#[from] ResolveError),
     #[error("Unknown transport type")]
     UnknownTransportType,
+    #[error("Offer does not contain required rtcp-mux")]
+    RtcpMuxRequired,
 }
 
 pub(crate) struct OfferedTransport {
@@ -166,6 +168,11 @@ impl OfferedTransport {
         remote_session_desc: &SessionDescription,
         remote_media_desc: &MediaDescription,
     ) -> Result<NegotiatedAnswer, TransportCreateError> {
+        // Without an RTCP socket the answer must accept rtcp-mux
+        if self.require_ports().rtcp.is_none() && !remote_media_desc.rtcp_mux {
+            return Err(TransportCreateError::RtcpMuxRequired);
+        }
+
         let connectivity = if self.ice_agent.is_some()
             && let Some(remote_ice_credentials) =
                 remote_ice_credentials(remote_session_desc, remote_media_desc)
@@ -361,9 +368,14 @@ pub(super) fn create_from_offer(
     ice_credentials: &IceCredentials,
     stun_servers: &[SocketAddr],
     allow_cryptex: bool,
+    require_rtcp_mux: bool,
     session_desc: &SessionDescription,
     media_desc: &MediaDescription,
 ) -> Result<RtpTransport, TransportCreateError> {
+    if require_rtcp_mux && !media_desc.rtcp_mux {
+        return Err(TransportCreateError::RtcpMuxRequired);
+    }
+
     let connectivity =
         if let Some(remote_ice_credentials) = remote_ice_credentials(session_desc, media_desc) {
             // The answerer is controlled, unless the offerer is a lite implementation

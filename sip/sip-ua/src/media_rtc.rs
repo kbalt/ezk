@@ -150,9 +150,8 @@ impl MediaBackend for RtcMediaBackend {
         let code = match error {
             TransportCreateError::FailedSdesSrtp(_)
             | TransportCreateError::InvalidSetupAttribute
-            | TransportCreateError::MissingFingerprintAttribute => {
-                WarnCode::ATTRIBUTE_NOT_UNDERSTOOD
-            }
+            | TransportCreateError::MissingFingerprintAttribute
+            | TransportCreateError::RtcpMuxRequired => WarnCode::ATTRIBUTE_NOT_UNDERSTOOD,
             TransportCreateError::Resolve(ResolveError::MissingConnectionAttribute) => {
                 WarnCode::SESSION_DESCRIPTION_PARAMETER_NOT_UNDERSTOOD
             }

@@ -968,6 +968,7 @@ impl SdpSession {
             &self.ice_credentials,
             &self.stun_servers,
             self.config.enable_cryptex,
+            matches!(self.config.rtcp_mux_policy, RtcpMuxPolicy::Require),
             session_desc,
             remote_media_desc,
         )?;
