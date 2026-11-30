@@ -157,7 +157,7 @@ impl ClientAuthenticator for DigestAuthenticator {
                         QopOption::Auth | QopOption::AuthInt => {
                             let hash = (qop_entry.hash)(
                                 format!(
-                                    "{}:{}:{:08X}:{}:auth:{}",
+                                    "{}:{}:{:08x}:{}:auth:{}",
                                     qop_entry.ha1,
                                     response.header.nonce,
                                     qop_response.nc,
@@ -424,7 +424,7 @@ impl DigestAuthenticator {
 
                 let response = hash(
                     format!(
-                        "{}:{}:{:08X}:{}:auth-int:{}",
+                        "{}:{}:{:08x}:{}:auth-int:{}",
                         ha1, challenge.nonce, nc, cnonce, ha2
                     )
                     .as_bytes(),
@@ -447,7 +447,7 @@ impl DigestAuthenticator {
 
                 let response = hash(
                     format!(
-                        "{}:{}:{:08X}:{}:auth:{}",
+                        "{}:{}:{:08x}:{}:auth:{}",
                         ha1, challenge.nonce, nc, cnonce, ha2
                     )
                     .as_bytes(),
