@@ -393,7 +393,7 @@ impl DigestAuthenticator {
         );
 
         if is_session {
-            ha1 = format!("{}:{}:{}", ha1, challenge.nonce, cnonce);
+            ha1 = hash(format!("{}:{}:{}", ha1, challenge.nonce, cnonce).as_bytes());
         }
 
         let ctx = PrintCtx {
