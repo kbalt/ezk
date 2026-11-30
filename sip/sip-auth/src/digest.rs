@@ -157,11 +157,12 @@ impl ClientAuthenticator for DigestAuthenticator {
                         QopOption::Auth | QopOption::AuthInt => {
                             let hash = (qop_entry.hash)(
                                 format!(
-                                    "{}:{}:{:08x}:{}:auth:{}",
+                                    "{}:{}:{:08x}:{}:{}:{}",
                                     qop_entry.ha1,
                                     response.header.nonce,
                                     qop_response.nc,
                                     qop_response.cnonce,
+                                    qop_response.qop,
                                     qop_entry.ha2
                                 )
                                 .as_bytes(),
@@ -749,6 +750,15 @@ mod test {
                 let qop_response = qop_response.unwrap();
                 assert_eq!(qop_response.qop, QopOption::AuthInt);
                 assert_eq!(qop_response.nc, 2);
+                let (_, qop_entry) = &authenticator.qop_responses[0];
+                let expected = (qop_entry.hash)(
+                    format!(
+                        "{}:{}:00000002:{}:auth-int:{}",
+                        qop_entry.ha1, nonce, qop_response.cnonce, qop_entry.ha2
+                    )
+                    .as_bytes(),
+                );
+                assert_eq!(response, expected.as_str());
                 assert!(!userhash);
                 assert_eq!(other, vec![]);
                 assert_ne!(resp_value, response)
