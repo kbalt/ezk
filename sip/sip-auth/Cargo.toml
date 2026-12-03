@@ -18,8 +18,8 @@ workspace = true
 sip-types.workspace = true
 
 bytesstr = "1"
-md5 = "0.7"
-sha2 = "0.10"
+md5 = "0.8"
+sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 log = "0.4"

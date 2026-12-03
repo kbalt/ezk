@@ -7,6 +7,7 @@ use crate::print::PrintCtx;
 use anyhow::Result;
 use bytes::Bytes;
 use internal::IResult;
+use nom::Parser;
 use nom::bytes::complete::take_while;
 use nom::character::complete::digit1;
 use nom::combinator::map_res;
@@ -41,7 +42,8 @@ impl HeaderParse for CSeq {
                 Method::parse(src),
             ),
             |(cseq, method)| -> Result<_, ParseIntError> { Ok(CSeq { cseq, method }) },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

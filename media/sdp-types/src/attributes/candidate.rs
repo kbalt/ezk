@@ -4,12 +4,13 @@ use crate::{ice_char, not_whitespace, probe_host6};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::bytes::complete::{tag, take_while, take_while_m_n, take_while1};
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res};
 use nom::error::context;
 use nom::multi::many0;
-use nom::sequence::{preceded, tuple};
+use nom::sequence::preceded;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -38,7 +39,8 @@ impl UntaggedAddress {
                         UntaggedAddress::Fqdn(BytesStr::from_parse(src, address))
                     }
                 }),
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -108,7 +110,7 @@ impl IceCandidate {
         context(
     "parsing ice candidate",
             map_res(
-                tuple((
+                (
                     // foundation
                     take_while_m_n(1, 32, ice_char),
                     ws((
@@ -132,7 +134,7 @@ impl IceCandidate {
                         // value
                         take_while1(not_whitespace),
                     ))),
-                )),
+                ),
             |(foundation, (component, transport, priority, address, port, type_), p_ext)| -> Result<IceCandidate, InvalidCandidateParamError> {
                 let mut unknown = vec![];
 
@@ -164,7 +166,7 @@ impl IceCandidate {
                 })
             }
             )
-        )(i)
+        ).parse(i)
     }
 }
 

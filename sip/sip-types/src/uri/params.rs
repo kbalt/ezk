@@ -3,6 +3,7 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use internal::ws;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while};
 use nom::combinator::{map, map_res, opt};
@@ -130,7 +131,8 @@ impl<S: ParamsSpec> Params<S> {
                     },
                 )),
                 Option::unwrap_or_default,
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -310,7 +312,8 @@ impl Param {
                         },
                     })
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }

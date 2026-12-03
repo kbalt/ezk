@@ -6,6 +6,7 @@ use crate::parse::Parse;
 use crate::print::PrintCtx;
 use bytes::Bytes;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res};
 use std::fmt;
@@ -46,7 +47,8 @@ impl HeaderParse for RAck {
                 Method::parse(src),
             )),
             |(rack, cseq, method)| RAck { rack, cseq, method },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

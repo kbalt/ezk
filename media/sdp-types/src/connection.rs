@@ -1,6 +1,7 @@
 use crate::{TaggedAddress, slash_num};
 use bytes::Bytes;
 use internal::IResult;
+use nom::Parser;
 use nom::combinator::opt;
 use nom::sequence::pair;
 use std::fmt;
@@ -26,7 +27,7 @@ impl Connection {
 
         match &address {
             TaggedAddress::IP4(_) | TaggedAddress::IP4FQDN(_) => {
-                let (i, ttl) = opt(pair(slash_num, opt(slash_num)))(i)?;
+                let (i, ttl) = opt(pair(slash_num, opt(slash_num))).parse(i)?;
 
                 let (ttl, num) = match ttl {
                     None => (None, None),
@@ -36,7 +37,7 @@ impl Connection {
                 Ok((i, Connection { address, ttl, num }))
             }
             TaggedAddress::IP6(_) | TaggedAddress::IP6FQDN(_) => {
-                let (i, num) = opt(slash_num)(i)?;
+                let (i, num) = opt(slash_num).parse(i)?;
 
                 Ok((
                     i,

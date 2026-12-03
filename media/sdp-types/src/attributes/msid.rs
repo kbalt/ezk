@@ -4,6 +4,7 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     bytes::complete::take_while1,
     combinator::{map, opt},
     error::context,
@@ -42,7 +43,8 @@ impl MsId {
                     appdata: appdata.map(|appdata| BytesStr::from_parse(src, appdata)),
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

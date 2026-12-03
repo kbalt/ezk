@@ -6,8 +6,8 @@ use crate::uri::NameAddr;
 use crate::uri::params::{CPS, Params};
 use bytes::Bytes;
 use internal::IResult;
+use nom::Parser;
 use nom::combinator::map;
-use nom::sequence::tuple;
 use std::fmt;
 
 /// `Contact` header
@@ -36,9 +36,10 @@ impl ConstNamed for Contact {
 impl HeaderParse for Contact {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((NameAddr::parse_no_params(src), Params::<CPS>::parse(src))),
+            (NameAddr::parse_no_params(src), Params::<CPS>::parse(src)),
             |(uri, params)| Contact { uri, params },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

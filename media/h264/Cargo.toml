@@ -10,8 +10,8 @@ repository.workspace = true
 bytes = "1.10.0"
 thiserror = "2.0.11"
 
-openh264 = { version = "0.8", optional = true }
-openh264-sys2 = { version = "0.8", optional = true }
+openh264 = { version = "0.9", optional = true }
+openh264-sys2 = { version = "0.9", optional = true }
 
 [features]
 default = ["openh264"]

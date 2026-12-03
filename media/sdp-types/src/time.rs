@@ -1,5 +1,6 @@
 use internal::IResult;
 use internal::ws;
+use nom::Parser;
 use nom::character::complete::digit1;
 use nom::combinator::map;
 use nom::combinator::map_res;
@@ -36,7 +37,8 @@ impl Time {
                 )),
                 |(start, stop)| Time { start, stop },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

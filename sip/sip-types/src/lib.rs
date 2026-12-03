@@ -32,4 +32,5 @@ pub mod _private_reexport {
     pub use bytes::Bytes;
     pub use internal::{IResult, identity};
     pub use nom;
+    pub use nom_language;
 }

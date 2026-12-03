@@ -2,6 +2,7 @@ use crate::{not_whitespace, slash_num};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while1};
 use nom::character::complete::digit1;
@@ -29,7 +30,8 @@ impl MediaType {
                 map(tag("text"), |_| MediaType::Text),
                 map(tag("application"), |_| MediaType::App),
             )),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -88,7 +90,8 @@ impl TransportProtocol {
                 map(take_while1(not_whitespace), |tp| {
                     TransportProtocol::Other(BytesStr::from_parse(src, tp))
                 }),
-            ))(i)
+            ))
+            .parse(i)
         }
     }
 }
@@ -140,7 +143,8 @@ impl Media {
                     fmts,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

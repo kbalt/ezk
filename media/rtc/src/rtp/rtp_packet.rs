@@ -1,6 +1,10 @@
-use crate::rtp::{RtpExtensionsWriter, RtpTimestamp, SequenceNumber, Ssrc, parse_extensions};
+use crate::rtp::{
+    RtpExtensionsWriter, RtpTimestamp, SequenceNumber, SerializedRtpExtensions, Ssrc,
+    parse_extensions,
+};
 use bytes::Bytes;
-use rtp_types::{RtpPacketBuilder, prelude::RtpPacketWriter};
+use rtp_types::extension::ExtensionBlock;
+use rtp_types::{RtpExtensionsBlockWrite, RtpPacketBuilder, prelude::RtpPacketWriter};
 
 #[derive(Debug, Clone)]
 pub struct RtpPacket {
@@ -30,7 +34,7 @@ pub struct RtpExtensionIds {
 
 impl RtpPacket {
     pub(crate) fn write_vec(&self, extension_ids: RtpExtensionIds, vec: &mut Vec<u8>) {
-        let builder = RtpPacketBuilder::<_, Vec<u8>>::new()
+        let builder = RtpPacketBuilder::new()
             .payload_type(self.pt)
             .sequence_number(self.sequence_number.0)
             .ssrc(self.ssrc.0)
@@ -38,15 +42,10 @@ impl RtpPacket {
             .marker_bit(self.marker)
             .payload(&self.payload[..]);
 
-        let builder = self.extensions.write(extension_ids, builder);
-
-        vec.reserve(builder.calculate_size().unwrap());
-
-        let mut writer = RtpPacketWriterVec {
-            output: vec,
-            padding: None,
-        };
-        builder.write(&mut writer).unwrap();
+        match self.extensions.serialize(extension_ids) {
+            Some(extensions) => write_packet(builder.extension(extensions), vec),
+            None => write_packet(builder, vec),
+        }
     }
 
     pub(crate) fn to_vec(&self, extension_ids: RtpExtensionIds) -> Vec<u8> {
@@ -63,8 +62,9 @@ impl RtpPacket {
 
         let parsed = rtp_types::RtpPacket::parse(&packet[..])?;
 
-        let extensions = if let Some((profile, extension_data)) = parsed.extension() {
-            RtpExtensions::from_packet(extension_ids, &packet, profile, extension_data)
+        let extensions = if let Some(block) = parsed.extension::<ExtensionBlock>() {
+            let block = block?;
+            RtpExtensions::from_packet(extension_ids, &packet, block.extension_id(), block.data())
         } else {
             RtpExtensions {
                 mid: None,
@@ -119,11 +119,7 @@ impl RtpExtensions {
         this
     }
 
-    fn write<'b>(
-        &self,
-        ids: RtpExtensionIds,
-        packet_builder: RtpPacketBuilder<&'b [u8], Vec<u8>>,
-    ) -> RtpPacketBuilder<&'b [u8], Vec<u8>> {
+    fn serialize(&self, ids: RtpExtensionIds) -> Option<SerializedRtpExtensions> {
         let mut writer = RtpExtensionsWriter::new(false);
 
         if let Some((mid_id, mid)) = ids.mid.zip(self.mid.as_ref()) {
@@ -140,12 +136,24 @@ impl RtpExtensions {
         }
 
         if writer.is_empty() {
-            packet_builder
+            None
         } else {
-            let (profile, data) = writer.finish();
-            packet_builder.extension(profile, data)
+            Some(writer.finish())
         }
     }
+}
+
+fn write_packet<'a, E: RtpExtensionsBlockWrite>(
+    builder: RtpPacketBuilder<&'a [u8], E>,
+    vec: &'a mut Vec<u8>,
+) {
+    vec.reserve(builder.calculate_size().unwrap());
+
+    let mut writer = RtpPacketWriterVec {
+        output: vec,
+        padding: None,
+    };
+    builder.write(&mut writer).unwrap();
 }
 
 /// RTP Audio Level Indication extension value
@@ -179,7 +187,6 @@ struct RtpPacketWriterVec<'a> {
 impl<'a> RtpPacketWriter for RtpPacketWriterVec<'a> {
     type Output = ();
     type Payload = &'a [u8];
-    type Extension = Vec<u8>;
 
     fn reserve(&mut self, size: usize) {
         if self.output.len() < size {
@@ -189,10 +196,6 @@ impl<'a> RtpPacketWriter for RtpPacketWriterVec<'a> {
 
     fn push(&mut self, data: &[u8]) {
         self.output.extend_from_slice(data)
-    }
-
-    fn push_extension(&mut self, extension_data: &Self::Extension) {
-        self.push(extension_data)
     }
 
     fn push_payload(&mut self, data: &Self::Payload) {

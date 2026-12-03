@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while};
 use nom::combinator::map;
@@ -56,7 +57,8 @@ impl TaggedAddress {
                         }),
                     ),
                 )),
-            )(i)
+            )
+            .parse(i)
         }
     }
 }

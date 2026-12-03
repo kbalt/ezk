@@ -9,6 +9,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::bytes::complete::take_while1;
 use nom::combinator::map_res;
 use std::fmt;
@@ -37,7 +38,8 @@ impl HeaderParse for Replaces {
                     early_only: params.get("early-only").is_some(),
                 })
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

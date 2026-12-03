@@ -4,12 +4,13 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     branch::alt,
     bytes::complete::{is_not, tag, take_while1},
     character::complete::{char, u8, u32},
     combinator::{map, opt},
     error::context,
-    sequence::{preceded, separated_pair, tuple},
+    sequence::{preceded, separated_pair},
 };
 
 use crate::not_whitespace;
@@ -60,13 +61,13 @@ impl Ssrc {
                         }),
                         // fmtp
                         map(
-                            tuple((
+                            (
                                 preceded(tag("fmtp:"), u8),
                                 preceded(
                                     take_while1(char::is_whitespace),
                                     take_while1(not_whitespace),
                                 ),
-                            )),
+                            ),
                             |(pt, params)| SourceAttribute::Fmtp {
                                 pt,
                                 params: BytesStr::from_parse(src, params),
@@ -74,7 +75,7 @@ impl Ssrc {
                         ),
                         // other
                         map(
-                            tuple((is_not(":"), opt(preceded(char(':'), take_while1(|_| true))))),
+                            (is_not(":"), opt(preceded(char(':'), take_while1(|_| true)))),
                             |(key, value)| SourceAttribute::Other {
                                 name: BytesStr::from_parse(src, key),
                                 value: value.map(|value| BytesStr::from_parse(src, value)),
@@ -84,7 +85,8 @@ impl Ssrc {
                 ),
                 |(ssrc, attribute)| Self { ssrc, attribute },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

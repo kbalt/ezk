@@ -3,12 +3,13 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     branch::alt,
     bytes::complete::{tag, take_while1},
     character::complete::digit1,
     combinator::{map, map_res, opt},
     multi::many0,
-    sequence::{preceded, tuple},
+    sequence::preceded,
 };
 use std::{fmt, str::FromStr};
 
@@ -24,7 +25,7 @@ pub struct ExtMap {
 impl ExtMap {
     pub fn parse<'i>(src: &Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((
+            (
                 // id
                 map_res(digit1, FromStr::from_str),
                 // direction
@@ -46,14 +47,15 @@ impl ExtMap {
                         BytesStr::from_parse(src, attr)
                     }),
                 )),
-            )),
+            ),
             |(id, direction, extension_name, extension_attributes)| Self {
                 id,
                 direction: direction.unwrap_or(Direction::SendRecv),
                 extension_name: BytesStr::from_parse(src, extension_name.trim()),
                 extension_attributes,
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

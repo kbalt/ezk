@@ -7,12 +7,13 @@ use crate::print::{Print, PrintCtx, UriContext};
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::AsChar;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while, take_while1};
 use nom::character::complete::{char, u8};
 use nom::combinator::{map, map_res, opt, recognize, verify};
 use nom::multi::many0;
-use nom::sequence::{delimited, preceded, tuple};
+use nom::sequence::{delimited, preceded};
 use std::fmt;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -35,7 +36,8 @@ impl Parse for Host {
                 map(hostname, |hostname| {
                     Self::Name(BytesStr::from_parse(src, hostname))
                 }),
-            ))(i)
+            ))
+            .parse(i)
         }
     }
 }
@@ -43,12 +45,12 @@ impl_from_str!(Host);
 
 /// IPv4addresses =  1*3DIGIT "." 1*3DIGIT "." 1*3DIGIT "." 1*3DIGIT
 fn ip4_address(i: &str) -> IResult<&str, &str> {
-    recognize(tuple((u8, char('.'), u8, char('.'), u8, char('.'), u8)))(i)
+    recognize((u8, char('.'), u8, char('.'), u8, char('.'), u8)).parse(i)
 }
 
 /// IPv6reference  =  "[" IPv6address "]"
 fn ip6_reference(i: &str) -> IResult<&str, &str> {
-    delimited(char('['), ip6_address, char(']'))(i)
+    delimited(char('['), ip6_address, char(']')).parse(i)
 }
 
 fn ip6_address(i: &str) -> IResult<&str, &str> {
@@ -58,18 +60,15 @@ fn ip6_address(i: &str) -> IResult<&str, &str> {
 /// Pretty relaxed hostname parsing.
 /// SIP ABNF is too strict for modern definitions of allowed DNS names.
 fn hostname(i: &str) -> IResult<&str, &str> {
-    recognize(tuple((
-        label,
-        many0(tuple((char('.'), label))),
-        opt(char('.')),
-    )))(i)
+    recognize((label, many0((char('.'), label)), opt(char('.')))).parse(i)
 }
 
 fn label(i: &str) -> IResult<&str, &str> {
     verify(
         take_while1(|c: char| c.is_alphanum() || c == '-'),
         |label: &str| !(label.starts_with('-') || label.ends_with('-')),
-    )(i)
+    )
+    .parse(i)
 }
 
 impl From<IpAddr> for Host {
@@ -135,10 +134,10 @@ impl Parse for HostPort {
     fn parse(src: &bytes::Bytes) -> impl Fn(&str) -> IResult<&str, Self> + '_ {
         move |i| {
             map_res(
-                tuple((
+                (
                     Host::parse(src),
                     opt(preceded(tag(":"), take_while(char::is_dec_digit))),
-                )),
+                ),
                 |(host, port): (Host, Option<&str>)| -> Result<_, ParseIntError> {
                     Ok(HostPort {
                         host,
@@ -148,7 +147,8 @@ impl Parse for HostPort {
                         },
                     })
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }

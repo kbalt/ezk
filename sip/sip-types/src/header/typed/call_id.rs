@@ -5,6 +5,7 @@ use crate::print::PrintCtx;
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, identity};
+use nom::Parser;
 use nom::combinator::map;
 
 /// `Call-ID`header
@@ -26,7 +27,7 @@ impl ConstNamed for CallID {
 
 impl HeaderParse for CallID {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
-        map(identity(), |i| Self(BytesStr::from_parse(src, i.trim())))(i)
+        map(identity(), |i| Self(BytesStr::from_parse(src, i.trim()))).parse(i)
     }
 }
 

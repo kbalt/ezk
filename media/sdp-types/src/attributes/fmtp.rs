@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res};
 use nom::error::context;
@@ -38,7 +39,8 @@ impl Fmtp {
                     params: BytesStr::from_parse(src, params),
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

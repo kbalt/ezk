@@ -528,15 +528,20 @@ fn hash_md5(i: &[u8]) -> String {
 }
 
 fn hash_sha256(i: &[u8]) -> String {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(i);
-    format!("{:x}", hasher.finalize())
+    array_to_string(&sha2::Sha256::digest(i))
 }
 
 fn hash_sha512_trunc256(i: &[u8]) -> String {
-    let mut hasher = sha2::Sha512_256::new();
-    hasher.update(i);
-    format!("{:x}", hasher.finalize())
+    array_to_string(&sha2::Sha512_256::digest(i))
+}
+
+fn array_to_string(i: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(i.len().saturating_mul(2));
+    for value in i {
+        write!(&mut out, "{:02x}", value).expect("Write to string should not fail");
+    }
+    out
 }
 
 type HashFn = fn(&[u8]) -> String;

@@ -1,13 +1,14 @@
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while1};
 use nom::character::complete::{char, digit1};
 use nom::combinator::{map, map_res, not, opt, peek};
 use nom::error::context;
 use nom::multi::{separated_list0, separated_list1};
-use nom::sequence::{preceded, separated_pair, terminated, tuple};
+use nom::sequence::{preceded, separated_pair, terminated};
 use std::fmt;
 
 /// Crypto attribte (for SRTP only) (`a=crypto`)
@@ -53,7 +54,8 @@ impl SrtpCrypto {
                     params,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -105,7 +107,7 @@ macro_rules! suite {
                                 _ => Self::Ext(BytesStr::from_parse(src, suite)),
                             }
                         }),
-                    )(i)
+                    ).parse(i)
                 }
             }
 
@@ -216,7 +218,8 @@ impl SrtpSessionParam {
                         |ext| Self::Ext(BytesStr::from_parse(src, ext)),
                     ),
                 )),
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -279,13 +282,13 @@ impl SrtpKeyingMaterial {
             context(
                 "parsing keying material",
                 map(
-                    tuple((
+                    (
                         // key and salt
                         take_while1(is_base64_char),
                         // lifetime
                         opt(map(
                             terminated(
-                                preceded(char('|'), tuple((opt(tag("2^")), number))),
+                                preceded(char('|'), (opt(tag("2^")), number)),
                                 // Do not parse the mki here by mistake
                                 peek(not(char(':'))),
                             ),
@@ -298,14 +301,15 @@ impl SrtpKeyingMaterial {
                             char('|'),
                             separated_pair(number, char(':'), number),
                         )),
-                    )),
+                    ),
                     |(key_and_salt, lifetime, mki)| Self {
                         key_and_salt: BytesStr::from_parse(src, key_and_salt),
                         lifetime,
                         mki,
                     },
                 ),
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -337,7 +341,8 @@ fn parse_srtp_key_params(
         separated_list1(
             char(';'),
             preceded(tag("inline:"), SrtpKeyingMaterial::parse(src)),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -354,7 +359,7 @@ fn is_base64_char(c: char) -> bool {
 }
 
 fn number(i: &str) -> IResult<&str, u32> {
-    context("parsing number", map_res(digit1, str::parse))(i)
+    context("parsing number", map_res(digit1, str::parse)).parse(i)
 }
 
 #[cfg(test)]

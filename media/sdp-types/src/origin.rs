@@ -2,6 +2,7 @@ use crate::{TaggedAddress, not_whitespace};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::bytes::complete::take_while;
 use nom::combinator::map;
 use nom::error::context;
@@ -47,7 +48,8 @@ impl Origin {
                     address,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

@@ -2,6 +2,7 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     branch::alt,
     bytes::complete::{tag_no_case, take_while1},
     character::complete::{char, u8},
@@ -155,7 +156,8 @@ impl RtcpFeedback {
                 ),
                 |(pt, kind)| RtcpFeedback { pt, kind },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

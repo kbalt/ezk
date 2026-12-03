@@ -4,6 +4,7 @@ use crate::ice_char;
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::bytes::complete::{take_while_m_n, take_while1};
 use nom::combinator::map;
 use nom::error::context;
@@ -31,7 +32,8 @@ impl IceOptions {
                 })),
                 |options| Self { options },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -70,7 +72,8 @@ impl IceUsernameFragment {
             map(take_while_m_n(4, 256, ice_char), |ufrag| Self {
                 ufrag: BytesStr::from_parse(src, ufrag),
             }),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -95,6 +98,7 @@ impl IcePassword {
             map(take_while_m_n(22, 256, ice_char), |pwd| Self {
                 pwd: BytesStr::from_parse(src, pwd),
             }),
-        )(i)
+        )
+        .parse(i)
     }
 }

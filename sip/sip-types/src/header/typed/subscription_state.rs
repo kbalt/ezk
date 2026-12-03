@@ -8,6 +8,7 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use internal::ws;
+use nom::Parser;
 use nom::bytes::complete::take_while1;
 use nom::combinator::map_res;
 use std::fmt;
@@ -160,7 +161,8 @@ impl HeaderParse for SubscriptionState {
                     params,
                 })
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

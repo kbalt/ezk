@@ -9,9 +9,10 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use internal::ws;
+use nom::Parser;
 use nom::bytes::complete::{tag, take_while};
 use nom::combinator::map;
-use nom::sequence::{delimited, preceded, tuple};
+use nom::sequence::{delimited, preceded};
 use std::fmt;
 
 /// `Via` header
@@ -23,7 +24,7 @@ pub struct Via {
 }
 
 fn parse_sip_version(i: &str) -> IResult<&str, ()> {
-    map(ws((tag("SIP"), tag("/"), tag("2.0"), tag("/"))), |_| ())(i)
+    map(ws((tag("SIP"), tag("/"), tag("2.0"), tag("/"))), |_| ()).parse(i)
 }
 
 impl Via {
@@ -49,7 +50,7 @@ impl ConstNamed for Via {
 impl HeaderParse for Via {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((
+            (
                 preceded(
                     parse_sip_version,
                     delimited(
@@ -60,13 +61,14 @@ impl HeaderParse for Via {
                 ),
                 HostPort::parse(src),
                 Params::<CPS>::parse(src),
-            )),
+            ),
             move |(tp, hp, p)| Via {
                 transport: BytesStr::from_parse(src, tp),
                 sent_by: hp,
                 params: p,
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

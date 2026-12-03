@@ -1,6 +1,6 @@
 use nom::bytes::complete::take_while;
 use nom::error::ParseError;
-use nom::{IResult, InputIter, InputLength, InputTakeAtPosition};
+use nom::{IResult, Parser};
 
 pub trait WsTuple<I, O, E> {
     fn parse(&mut self, i: I) -> IResult<I, O, E>;
@@ -10,8 +10,8 @@ pub trait WsTuple<I, O, E> {
 #[inline]
 pub fn ws<I, O, E, L>(mut l: L) -> impl FnMut(I) -> IResult<I, O, E>
 where
-    I: InputLength + InputIter + InputTakeAtPosition,
-    <I as InputTakeAtPosition>::Item: Into<char>,
+    I: nom::Input,
+    <I as nom::Input>::Item: Into<char>,
     E: ParseError<I>,
     L: WsTuple<I, O, E>,
 {
@@ -40,15 +40,15 @@ macro_rules! ws_impl {
     (@impl_ $($gen:ident $gen_fn:ident;)+) => {
         impl<
             $($gen,)*
-            Input: InputLength + InputIter + InputTakeAtPosition,
+            Input: nom::Input,
             Error: ParseError<Input>,
             $(
-                $gen_fn: FnMut(Input) -> IResult<Input, $gen, Error>,
+                $gen_fn: Parser<Input, Output = $gen, Error = Error>,
             )*
             >
             WsTuple<Input, ($($gen,)*), Error> for ($($gen_fn,)*)
             where
-                <Input as InputTakeAtPosition>::Item: Into<char>,
+                <Input as nom::Input>::Item: Into<char>,
             {
                 #[allow(non_snake_case)]
                 fn parse(&mut self, input: Input) -> IResult<Input, ( $($gen,)* ), Error> {
@@ -56,7 +56,7 @@ macro_rules! ws_impl {
 
                     $(
                     let (input, _) = take_while(whitespace)(input)?;
-                    let (input, $gen) = ($gen_fn)(input)?;
+                    let (input, $gen) = $gen_fn.parse(input)?;
                     )*
 
                     Ok((input, ($($gen,)*)))

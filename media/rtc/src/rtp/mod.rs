@@ -3,7 +3,7 @@
 mod extensions;
 mod rtp_packet;
 
-pub(crate) use extensions::{RtpExtensionsWriter, parse_extensions};
+pub(crate) use extensions::{RtpExtensionsWriter, SerializedRtpExtensions, parse_extensions};
 pub use rtp_packet::{RtpAudioLevelExt, RtpExtensionIds, RtpExtensions, RtpPacket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

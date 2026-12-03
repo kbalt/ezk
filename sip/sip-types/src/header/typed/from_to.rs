@@ -6,8 +6,8 @@ use crate::uri::params::{CPS, Params};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::combinator::map;
-use nom::sequence::tuple;
 use std::fmt;
 
 /// Type which represent the `From` and `To` header value
@@ -31,13 +31,14 @@ impl FromTo {
 impl HeaderParse for FromTo {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((NameAddr::parse_no_params(src), Params::<CPS>::parse(src))),
+            (NameAddr::parse_no_params(src), Params::<CPS>::parse(src)),
             |(uri, mut params)| FromTo {
                 uri,
                 tag: params.take("tag"),
                 params,
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

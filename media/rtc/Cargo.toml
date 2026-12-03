@@ -18,20 +18,20 @@ stun-types.workspace = true
 srtp.workspace = true
 
 rtcp-types = "0.3"
-rtp-types = "0.1"
+rtp-types = "0.2"
 
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 bytesstr = "1.0.2"
 rand = "0.10"
 rcgen = "0.14"
-sha2 = "0.10"
+sha2 = "0.11"
 slotmap = "1.0.7"
 thiserror = "2"
 time = "0.3"
 smallvec = "1"
 
-dimpl = { version = "0.7", default-features = false, features = ["rust-crypto"] }
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
 
 tokio = { version = "1", features = ["net", "macros", "time"], optional = true }
 quinn-udp = { version = "0.6", optional = true }

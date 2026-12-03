@@ -3,10 +3,10 @@
 use crate::TaggedAddress;
 use bytes::Bytes;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res, opt};
 use nom::error::context;
-use nom::sequence::tuple;
 use std::fmt;
 use std::str::FromStr;
 
@@ -31,18 +31,19 @@ impl Rtcp {
         context(
             "parsing rtcp field",
             map(
-                tuple((
+                (
                     // port
                     map_res(digit1, FromStr::from_str),
                     // optional tagged address
                     opt(ws((TaggedAddress::parse(src),))),
-                )),
+                ),
                 |(port, address)| Rtcp {
                     port,
                     address: address.map(|t| t.0),
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

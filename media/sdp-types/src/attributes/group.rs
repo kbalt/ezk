@@ -2,10 +2,10 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     bytes::complete::{take_while, take_while1},
     combinator::map,
     multi::separated_list1,
-    sequence::tuple,
 };
 use std::fmt;
 
@@ -18,7 +18,7 @@ pub struct Group {
 impl Group {
     pub fn parse<'i>(src: &Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((
+            (
                 // type
                 take_while(|c: char| !c.is_whitespace()),
                 take_while(char::is_whitespace),
@@ -29,12 +29,13 @@ impl Group {
                         BytesStr::from_parse(src, str)
                     }),
                 ),
-            )),
+            ),
             |(typ, _, mids)| Self {
                 typ: BytesStr::from_parse(src, typ),
                 mids,
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

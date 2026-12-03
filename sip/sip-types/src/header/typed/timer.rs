@@ -4,6 +4,7 @@ use crate::print::{AppendCtx, Print, PrintCtx};
 use crate::uri::params::{CPS, Params};
 use bytes::Bytes;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::character::complete::alphanumeric1;
 use nom::combinator::{map, map_res};
 use std::fmt;
@@ -57,7 +58,8 @@ impl HeaderParse for SessionExpires {
                     refresher,
                 }
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

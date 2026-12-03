@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::bytes::complete::{tag, take_while};
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res};
 use nom::error::context;
-use nom::sequence::tuple;
 use std::fmt;
 use std::str::FromStr;
 
@@ -30,17 +30,18 @@ impl Bandwidth {
         context(
             "parsing bandwidth",
             map(
-                tuple((
+                (
                     map(take_while(token), |m| BytesStr::from_parse(src, m)),
                     tag(":"),
                     map_res(digit1, FromStr::from_str),
-                )),
+                ),
                 |(modifier, _, value)| Bandwidth {
                     type_: modifier,
                     bandwidth: value,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

@@ -6,11 +6,12 @@ use crate::uri::params::{CPS, HPS, Params};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take_while};
 use nom::combinator::{map, map_res, opt};
 use nom::error::context;
-use nom::sequence::{preceded, terminated, tuple};
+use nom::sequence::{preceded, terminated};
 use percent_encoding::{AsciiSet, percent_decode_str, percent_encode};
 use std::borrow::Cow;
 use std::fmt;
@@ -156,13 +157,13 @@ impl Parse for SipUri {
         move |i| {
             context("parsing sip uri",
             map_res(
-                tuple((
+                (
                     parse_scheme,
                     parse_user_pw,
                     HostPort::parse(src),
                     Params::<CPS>::parse(src),
                     Params::<HPS>::parse(src),
-                )),
+                ),
                 |(sips, user_pw, host_port, uri_params, header_params)| -> Result<SipUri, Utf8Error> {
                     let user_part = user_part(src, user_pw)?;
 
@@ -174,7 +175,7 @@ impl Parse for SipUri {
                         header_params,
                     })
                 },
-            ))(i)
+            )).parse(i)
         }
     }
 }
@@ -184,7 +185,7 @@ impl SipUri {
     pub(crate) fn parse_no_params(src: &Bytes) -> impl Fn(&str) -> IResult<&str, Self> + '_ {
         move |i| {
             map_res(
-                tuple((parse_scheme, parse_user_pw, HostPort::parse(src))),
+                (parse_scheme, parse_user_pw, HostPort::parse(src)),
                 |(sips, user_pw, host_port)| -> Result<SipUri, Utf8Error> {
                     let user_part = user_part(src, user_pw)?;
 
@@ -196,7 +197,8 @@ impl SipUri {
                         header_params: Params::new(),
                     })
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -228,15 +230,17 @@ fn parse_scheme(i: &str) -> IResult<&str, bool> {
     alt((
         map(tag_no_case("sip:"), |_| false),
         map(tag_no_case("sips:"), |_| true),
-    ))(i)
+    ))
+    .parse(i)
 }
 
 fn parse_user_pw(i: &str) -> IResult<&str, Option<(&str, Option<&str>)>> {
     opt(terminated(
-        tuple((
+        (
             take_while(user),
             opt(preceded(tag(":"), take_while(password))),
-        )),
+        ),
         tag("@"),
-    ))(i)
+    ))
+    .parse(i)
 }

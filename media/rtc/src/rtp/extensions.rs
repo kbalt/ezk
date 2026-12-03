@@ -1,4 +1,6 @@
 use bytes::BufMut;
+use rtp_types::RtpExtensionsBlockWrite;
+use rtp_types::prelude::RtpPacketWriter;
 
 /// RFC 8285 section 4.2
 pub(crate) const PROFILE_ONE_BYTE: u16 = 0xBEDE;
@@ -55,7 +57,7 @@ impl RtpExtensionsWriter {
         self.buffer.put_slice(data);
     }
 
-    pub(crate) fn finish(mut self) -> (u16, Vec<u8>) {
+    pub(crate) fn finish(mut self) -> SerializedRtpExtensions {
         let profile = if self.two_byte {
             PROFILE_TWO_BYTE
         } else {
@@ -65,7 +67,30 @@ impl RtpExtensionsWriter {
         let padding = padding_32_bit_boundry(self.len);
         self.buffer.put_bytes(0, padding);
 
-        (profile, self.buffer)
+        SerializedRtpExtensions {
+            profile,
+            data: self.buffer,
+        }
+    }
+}
+
+/// RTP header extension block padded to a 32 bit boundary
+pub(crate) struct SerializedRtpExtensions {
+    profile: u16,
+    data: Vec<u8>,
+}
+
+impl RtpExtensionsBlockWrite for SerializedRtpExtensions {
+    fn extension_id(&self) -> u16 {
+        self.profile
+    }
+
+    fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn write<P, O>(&self, writer: &mut impl RtpPacketWriter<Payload = P, Output = O>) {
+        writer.push(&self.data)
     }
 }
 

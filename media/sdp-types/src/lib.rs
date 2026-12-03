@@ -1,6 +1,7 @@
 #![warn(unreachable_pub)]
 
 use internal::IResult;
+use nom::Parser;
 use nom::character::complete::{char, digit1};
 use nom::combinator::map_res;
 use nom::sequence::preceded;
@@ -35,7 +36,7 @@ pub use tagged_address::TaggedAddress;
 pub use time::Time;
 
 fn slash_num(i: &str) -> IResult<&str, u32> {
-    preceded(char('/'), map_res(digit1, FromStr::from_str))(i)
+    preceded(char('/'), map_res(digit1, FromStr::from_str)).parse(i)
 }
 
 fn not_whitespace(c: char) -> bool {

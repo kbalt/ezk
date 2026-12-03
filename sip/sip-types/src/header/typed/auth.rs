@@ -7,11 +7,12 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use internal::ws;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while, take_while1};
 use nom::combinator::{map, map_res};
 use nom::multi::many0;
-use nom::sequence::{preceded, tuple};
+use nom::sequence::preceded;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::borrow::Cow;
 use std::fmt;
@@ -47,7 +48,8 @@ impl AuthParam {
                     name: BytesStr::from_parse(src, name),
                     value: BytesStr::from_parse(src, value),
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -69,7 +71,8 @@ impl HeaderParse for AuthChallenge {
                     _ => Ok(Self::Other(Auth { scheme, params })),
                 }
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -225,7 +228,8 @@ impl HeaderParse for AuthResponse {
                     _ => Ok(Self::Other(Auth { scheme, params })),
                 }
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -590,26 +594,27 @@ fn parse_auth_params(
     src: &Bytes,
 ) -> impl Fn(&str) -> IResult<&str, (BytesStr, Vec<AuthParam>)> + '_ {
     move |i| {
-        tuple((
+        (
             map(take_while1(|c| !whitespace(c)), |scheme| {
                 BytesStr::from_parse(src, scheme)
             }),
             preceded(
                 take_while(whitespace),
                 map(
-                    tuple((
+                    (
                         AuthParam::parse(src),
                         many0(map(ws((tag(","), AuthParam::parse(src))), |(_, scheme)| {
                             scheme
                         })),
-                    )),
+                    ),
                     |(first_param, mut v)| {
                         v.insert(0, first_param);
                         v
                     },
                 ),
             ),
-        ))(i)
+        )
+            .parse(i)
     }
 }
 

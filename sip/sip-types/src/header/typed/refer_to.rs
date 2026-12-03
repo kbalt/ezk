@@ -10,7 +10,7 @@ use crate::{
 use bytes::Bytes;
 use core::fmt;
 use internal::IResult;
-use nom::{combinator::map, sequence::tuple};
+use nom::{Parser, combinator::map};
 
 /// Refer-To Header
 ///
@@ -27,9 +27,10 @@ impl ConstNamed for ReferTo {
 impl HeaderParse for ReferTo {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((NameAddr::parse_no_params(src), Params::<CPS>::parse(src))),
+            (NameAddr::parse_no_params(src), Params::<CPS>::parse(src)),
             |(uri, params)| ReferTo { uri, params },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

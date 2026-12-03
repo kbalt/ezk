@@ -6,7 +6,7 @@ use bytesstr::BytesStr;
 use headers::OneOrMore;
 use internal::IResult;
 use name::Name;
-use nom::error::{VerboseError, VerboseErrorKind};
+use nom_language::error::{VerboseError, VerboseErrorKind};
 
 mod error;
 pub mod headers;
@@ -149,9 +149,10 @@ macro_rules! from_str_header {
             fn parse<'i>(_: &$crate::_private_reexport::Bytes, i: &'i str) -> $crate::_private_reexport::IResult<&'i str, Self> {
                 use $crate::_private_reexport::nom;
                 use $crate::_private_reexport::identity;
+                use nom::Parser;
                 use nom::combinator::map_res;
 
-                let (i, o) = map_res(identity(), |x| x.parse())(i.trim())?;
+                let (i, o) = map_res(identity(), |x| x.parse()).parse(i.trim())?;
 
                 Ok((i, Self(o)))
             }

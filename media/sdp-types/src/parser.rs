@@ -10,7 +10,7 @@ use nom::Finish;
 #[derive(Debug, thiserror::Error)]
 pub enum ParseSessionDescriptionError {
     #[error("{0}")]
-    ParseError(nom::error::VerboseError<String>),
+    ParseError(nom_language::error::VerboseError<String>),
     #[error("message ended unexpectedly")]
     Incomplete,
     #[error("message is missing the origin field (o=)")]
@@ -21,8 +21,8 @@ pub enum ParseSessionDescriptionError {
     MissingTime,
 }
 
-impl From<nom::error::VerboseError<&str>> for ParseSessionDescriptionError {
-    fn from(value: nom::error::VerboseError<&str>) -> Self {
+impl From<nom_language::error::VerboseError<&str>> for ParseSessionDescriptionError {
+    fn from(value: nom_language::error::VerboseError<&str>) -> Self {
         Self::ParseError(verbose_error_to_owned(value))
     }
 }

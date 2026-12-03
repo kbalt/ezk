@@ -2,6 +2,7 @@ use crate::parse::{Parse, token};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag_no_case, take_while1};
 use nom::combinator::map;
@@ -43,7 +44,7 @@ macro_rules! methods {
                    $(
                    map(tag_no_case($print), |_| Repr::$ident),
                    )*
-                ))(slice) as IResult<&str, Repr> {
+                )).parse(slice) as IResult<&str, Repr> {
                     Self(repr)
                 } else {
                     Self(Repr::Other(BytesStr::from_parse(src, slice)))
@@ -81,7 +82,7 @@ methods! {
 
 impl Parse for Method {
     fn parse(src: &Bytes) -> impl Fn(&str) -> IResult<&str, Self> + '_ {
-        move |i| map(take_while1(token), |slice| Self::from_parse(src, slice))(i)
+        move |i| map(take_while1(token), |slice| Self::from_parse(src, slice)).parse(i)
     }
 }
 impl_from_str!(Method);

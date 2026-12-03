@@ -13,11 +13,12 @@ use internal::IResult;
 use internal::ws;
 use memchr::memchr2;
 use nom::AsChar;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while};
 use nom::character::complete::char;
 use nom::combinator::{map, map_res, opt};
-use nom::sequence::{preceded, separated_pair, terminated, tuple};
+use nom::sequence::{preceded, separated_pair, terminated};
 use std::fmt;
 use std::str::FromStr;
 
@@ -77,7 +78,8 @@ impl Line {
                 name: BytesStr::from_parse(src, name).into(),
                 value: BytesStr::from_parse(src, value),
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 
@@ -107,7 +109,8 @@ impl Parse for MessageLine {
             alt((
                 map(StatusLine::parse(src), MessageLine::Response),
                 map(RequestLine::parse(src), MessageLine::Request),
-            ))(i)
+            ))
+            .parse(i)
         }
     }
 }
@@ -144,13 +147,11 @@ impl Parse for RequestLine {
                 separated_pair(
                     Method::parse(src),
                     take_while(whitespace),
-                    terminated(
-                        SipUri::parse(src),
-                        tuple((take_while(whitespace), tag("SIP/2.0"))),
-                    ),
+                    terminated(SipUri::parse(src), (take_while(whitespace), tag("SIP/2.0"))),
                 ),
                 |(method, uri)| RequestLine { method, uri },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -180,12 +181,12 @@ impl Parse for StatusLine {
         move |i| {
             map(
                 preceded(
-                    tuple((tag("SIP/2.0"), take_while(whitespace))),
-                    tuple((
+                    (tag("SIP/2.0"), take_while(whitespace)),
+                    (
                         map_res(take_while(char::is_dec_digit), u16::from_str),
                         take_while(whitespace),
                         opt(take_while(not_newline)),
-                    )),
+                    ),
                 ),
                 move |(code, _, reason): (_, _, Option<&str>)| -> StatusLine {
                     StatusLine {
@@ -196,7 +197,8 @@ impl Parse for StatusLine {
                         }),
                     }
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }

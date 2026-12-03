@@ -3,11 +3,12 @@
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::{IResult, ws};
+use nom::Parser;
 use nom::bytes::complete::{tag, take_while};
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res, opt};
 use nom::error::context;
-use nom::sequence::{preceded, terminated, tuple};
+use nom::sequence::{preceded, terminated};
 use std::fmt;
 use std::str::FromStr;
 
@@ -38,7 +39,7 @@ impl RtpMap {
         context(
             "parsing rtpmap",
             map(
-                tuple((
+                (
                     // payload num
                     map_res(digit1, FromStr::from_str),
                     // encoding
@@ -54,7 +55,7 @@ impl RtpMap {
                     opt(preceded(tag("/"), |rem| {
                         Ok(("", BytesStr::from_parse(src, rem)))
                     })),
-                )),
+                ),
                 |(payload, (encoding,), clock_rate, params)| RtpMap {
                     payload,
                     encoding,
@@ -62,7 +63,8 @@ impl RtpMap {
                     params,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

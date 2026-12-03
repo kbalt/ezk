@@ -6,7 +6,7 @@ pub(crate) const STUN_HEADER_LENGTH: usize = 20;
 
 bitfield! {
     /// Internal bitfield representing the STUN message head
-    pub struct MessageHead(u32);
+    pub struct MessageHead(pub(crate) u32);
 
     u8;
     pub z, _: 31, 30;

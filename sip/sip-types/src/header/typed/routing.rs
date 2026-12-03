@@ -5,8 +5,8 @@ use crate::uri::NameAddr;
 use crate::uri::params::{CPS, Params};
 use bytes::Bytes;
 use internal::IResult;
+use nom::Parser;
 use nom::combinator::map;
-use nom::sequence::tuple;
 use std::fmt;
 
 /// Implementation for all Route-related headers.
@@ -19,9 +19,10 @@ pub struct Routing {
 impl HeaderParse for Routing {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((NameAddr::parse_no_params(src), Params::<CPS>::parse(src))),
+            (NameAddr::parse_no_params(src), Params::<CPS>::parse(src)),
             |(uri, params)| Self { uri, params },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

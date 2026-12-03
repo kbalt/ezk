@@ -1,4 +1,4 @@
-use nom::error::VerboseError;
+use nom_language::error::VerboseError;
 
 use super::name::Name;
 use std::error;

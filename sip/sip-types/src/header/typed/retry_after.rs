@@ -7,10 +7,11 @@ use crate::uri::params::{CPS, Params};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::bytes::complete::{is_not, tag, take_while};
 use nom::character::complete::digit1;
 use nom::combinator::{map, map_res, opt};
-use nom::sequence::{delimited, preceded, tuple};
+use nom::sequence::{delimited, preceded};
 use std::fmt;
 use std::str::FromStr;
 
@@ -52,20 +53,21 @@ impl ConstNamed for RetryAfter {
 impl HeaderParse for RetryAfter {
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map(
-            tuple((
+            (
                 map_res(digit1, FromStr::from_str),
                 Params::<CPS>::parse(src),
                 opt(preceded(
                     take_while(whitespace),
                     delimited(tag("("), is_not(")"), tag(")")),
                 )),
-            )),
+            ),
             |(value, params, comment)| RetryAfter {
                 value,
                 params,
                 comment: comment.map(|str| BytesStr::from_parse(src, str)),
             },
-        )(i)
+        )
+        .parse(i)
     }
 }
 

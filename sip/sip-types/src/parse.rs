@@ -6,13 +6,14 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::Finish;
+use nom::Parser;
 use nom::bytes::complete::{escaped, is_not};
 use nom::character::complete::char;
-use nom::error::{VerboseError, VerboseErrorKind};
 use nom::sequence::delimited;
+use nom_language::error::{VerboseError, VerboseErrorKind};
 
 pub(crate) fn parse_quoted(i: &str) -> IResult<&str, &str> {
-    delimited(char('"'), escaped(is_not("\""), '\\', char('"')), char('"'))(i)
+    delimited(char('"'), escaped(is_not("\""), '\\', char('"')), char('"')).parse(i)
 }
 
 pub(crate) fn whitespace(c: char) -> bool {
@@ -53,7 +54,7 @@ pub trait Parse: Sized + FromStr {
 macro_rules! impl_from_str {
     ($ty:ty) => {
         impl std::str::FromStr for $ty {
-            type Err = $crate::_private_reexport::nom::error::VerboseError<String>;
+            type Err = $crate::_private_reexport::nom_language::error::VerboseError<String>;
 
             fn from_str(i: &str) -> Result<Self, Self::Err> {
                 <Self as Parse>::parse_str(i)

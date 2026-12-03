@@ -18,6 +18,7 @@ workspace = true
 internal.workspace = true
 
 bytesstr = "1"
-nom = "7"
+nom = "8"
+nom-language = "0.1"
 bytes = "1"
 thiserror = "2"

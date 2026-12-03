@@ -2,6 +2,7 @@ use std::{fmt, ops::RangeInclusive};
 
 use internal::IResult;
 use nom::{
+    Parser,
     branch::alt,
     bytes::complete::{tag, take_while1},
     character::complete::{u8, u32},
@@ -9,7 +10,7 @@ use nom::{
     error::context,
     multi::{many0, separated_list1},
     number::complete::float,
-    sequence::{delimited, preceded, separated_pair, terminated, tuple},
+    sequence::{delimited, preceded, separated_pair, terminated},
 };
 
 /// Image attributes attribute (`a=imageattr`)
@@ -64,11 +65,11 @@ impl ImageAttrXyRange {
             map(
                 delimited(
                     tag("["),
-                    tuple((
+                    (
                         terminated(u32, tag(":")),
                         opt(terminated(u32, tag(":"))),
                         u32,
-                    )),
+                    ),
                     tag("]"),
                 ),
                 |(lower, step, upper)| ImageAttrXyRange::Range {
@@ -82,7 +83,8 @@ impl ImageAttrXyRange {
                 ImageAttrXyRange::List,
             ),
             map(u32, ImageAttrXyRange::Value),
-        ))(i)
+        ))
+        .parse(i)
     }
 }
 
@@ -133,7 +135,8 @@ impl Param {
                 },
             ),
             map(preceded(tag("q="), float), Param::Q),
-        ))(i)
+        ))
+        .parse(i)
     }
 }
 
@@ -141,12 +144,12 @@ fn parse_set(i: &str) -> IResult<&str, ImageAttrSet> {
     map(
         delimited(
             tag("["),
-            tuple((
+            (
                 preceded(tag("x="), ImageAttrXyRange::parse),
                 tag(","),
                 preceded(tag("y="), ImageAttrXyRange::parse),
                 many0(preceded(tag(","), Param::parse)),
-            )),
+            ),
             tag("]"),
         ),
         |(x, _, y, params)| {
@@ -167,7 +170,8 @@ fn parse_set(i: &str) -> IResult<&str, ImageAttrSet> {
 
             ImageAttrSet { x, y, sar, par, q }
         },
-    )(i)
+    )
+    .parse(i)
 }
 
 fn parse_attr_list(i: &str) -> IResult<&str, ImageAttrSets> {
@@ -177,7 +181,8 @@ fn parse_attr_list(i: &str) -> IResult<&str, ImageAttrSets> {
             separated_list1(take_while1(char::is_whitespace), parse_set),
             ImageAttrSets::Sets,
         ),
-    ))(i)
+    ))
+    .parse(i)
 }
 
 impl ImageAttr {
@@ -216,7 +221,8 @@ impl ImageAttr {
                     ImageAttr { pt, send, recv }
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 

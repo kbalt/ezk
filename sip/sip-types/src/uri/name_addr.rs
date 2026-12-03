@@ -4,10 +4,11 @@ use crate::print::{AppendCtx, Print, PrintCtx};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
+use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while, take_while1};
 use nom::combinator::{map, opt};
-use nom::sequence::{delimited, tuple};
+use nom::sequence::delimited;
 use std::fmt;
 
 /// Represents an URI with a display name or just a URI
@@ -40,18 +41,19 @@ impl NameAddr {
         move |i| {
             map(
                 alt((
-                    tuple((
+                    (
                         opt(alt((parse_quoted, take_while1(display)))),
                         take_while(whitespace),
                         delimited(tag("<"), SipUri::parse(src), tag(">")),
-                    )),
+                    ),
                     map(SipUri::parse_no_params(src), |uri| (None, "", uri)),
                 )),
                 move |(name, _, uri)| Self {
                     name: name.map(|name| BytesStr::from_parse(src, name.trim())),
                     uri,
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }
@@ -61,18 +63,19 @@ impl Parse for NameAddr {
         move |i| {
             map(
                 alt((
-                    tuple((
+                    (
                         opt(alt((parse_quoted, take_while1(display)))),
                         take_while(whitespace),
                         delimited(tag("<"), SipUri::parse(src), tag(">")),
-                    )),
+                    ),
                     map(SipUri::parse(src), |uri| (None, "", uri)),
                 )),
                 move |(name, _, uri)| Self {
                     name: name.map(|name| BytesStr::from_parse(src, name.trim())),
                     uri,
                 },
-            )(i)
+            )
+            .parse(i)
         }
     }
 }

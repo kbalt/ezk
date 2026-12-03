@@ -2,6 +2,7 @@ use bytes::Bytes;
 use bytesstr::BytesStr;
 use internal::IResult;
 use nom::{
+    Parser,
     branch::alt,
     bytes::complete::{tag_no_case, take, take_while1},
     character::complete::char,
@@ -61,7 +62,8 @@ impl Fingerprint {
                     fingerprint,
                 },
             ),
-        )(i)
+        )
+        .parse(i)
     }
 }
 
