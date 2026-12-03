@@ -83,7 +83,16 @@ impl Encoder {
             eight_k,
             bits_per_sample: rate.bits_per_sample(),
             x: Default::default(),
-            band: Default::default(),
+            band: [
+                G722Band {
+                    det: 32,
+                    ..Default::default()
+                },
+                G722Band {
+                    det: 8,
+                    ..Default::default()
+                },
+            ],
             out_buffer: 0,
             out_bits: 0,
         }
