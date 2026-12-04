@@ -192,9 +192,11 @@ async fn receive_task<T>(
                     }
                 }
 
-                if let Err(e) = transport.send(b"\r\n\r\n").await {
-                    log::debug!("Failed to send keep alive request, {e}");
+                match transport.send(b"\r\n\r\n").await {
+                    Ok(()) => framed.decoder_mut().keep_alive_request_sent(),
+                    Err(e) => log::debug!("Failed to send keep alive request, {e}"),
                 }
+
                 continue;
             }
         };
