@@ -127,7 +127,7 @@ impl HeaderParse for SubscriptionState {
             ws((take_while1(|b| b != ';'), Params::<CPS>::parse(src))),
             |(sub_state, mut params)| -> anyhow::Result<Self> {
                 Ok(Self {
-                    state: match sub_state {
+                    state: match sub_state.to_ascii_lowercase().as_str() {
                         "active" => SubStateValue::Active,
                         "pending" => SubStateValue::Pending,
                         "terminated" => SubStateValue::Terminated,
@@ -136,7 +136,7 @@ impl HeaderParse for SubscriptionState {
                     reason: {
                         if let Some(r) = params.take_ignore_ascii_case("reason") {
                             use EventReasonValue::*;
-                            Some(match r.as_ref() {
+                            Some(match r.to_ascii_lowercase().as_str() {
                                 "deactivated" => Deactivated,
                                 "probation" => Probation,
                                 "rejected" => Rejected,
@@ -204,6 +204,29 @@ mod test {
         assert_eq!(state.expires, Some(3600));
         assert_eq!(state.reason, None);
         assert!(state.params.is_empty());
+    }
+
+    #[test]
+    fn subscription_state_parse_value_case_insensitive() {
+        let mut headers = Headers::new();
+        headers.insert(Name::SUBSCRIPTION_STATE, "Terminated;reason=Timeout");
+
+        let state: SubscriptionState = headers.get_named().unwrap();
+        assert_eq!(state.state, SubStateValue::Terminated);
+        assert_eq!(state.reason, Some(EventReasonValue::Timeout));
+    }
+
+    #[test]
+    fn subscription_state_parse_unknown_reason_keeps_case() {
+        let mut headers = Headers::new();
+        headers.insert(Name::SUBSCRIPTION_STATE, "ACTIVE;reason=Custom");
+
+        let state: SubscriptionState = headers.get_named().unwrap();
+        assert_eq!(state.state, SubStateValue::Active);
+        assert_eq!(
+            state.reason,
+            Some(EventReasonValue::Other(BytesStr::from_static("Custom")))
+        );
     }
 
     #[test]

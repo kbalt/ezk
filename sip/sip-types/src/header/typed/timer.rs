@@ -44,7 +44,7 @@ impl HeaderParse for SessionExpires {
             )),
             |(delta_secs, mut params)| -> Self {
                 let refresher = if let Some(param) = params.take_ignore_ascii_case("refresher") {
-                    match param.as_str() {
+                    match param.to_ascii_lowercase().as_str() {
                         "uas" => Refresher::Uas,
                         "uac" => Refresher::Uac,
                         _ => Refresher::Unspecified,
@@ -125,6 +125,18 @@ mod test {
 
         assert_eq!(se.delta_secs, 1000);
         assert_eq!(se.refresher, Refresher::Uac);
+    }
+
+    #[test]
+    fn session_expires_refresher_value_case_insensitive() {
+        let input = BytesStr::from_static("1000;Refresher=UAS");
+
+        let (rem, se) = SessionExpires::parse(input.as_ref(), &input).unwrap();
+
+        assert!(rem.is_empty());
+
+        assert_eq!(se.delta_secs, 1000);
+        assert_eq!(se.refresher, Refresher::Uas);
     }
 
     #[test]

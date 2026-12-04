@@ -459,7 +459,7 @@ pub enum QopOption {
 
 impl From<BytesStr> for QopOption {
     fn from(value: BytesStr) -> Self {
-        match value.as_ref() {
+        match value.to_ascii_lowercase().as_str() {
             "auth" => Self::Auth,
             "auth-int" => Self::AuthInt,
             token => Self::Other(value.slice_ref(token)),
