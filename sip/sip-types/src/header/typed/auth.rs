@@ -462,7 +462,7 @@ impl From<BytesStr> for QopOption {
         match value.to_ascii_lowercase().as_str() {
             "auth" => Self::Auth,
             "auth-int" => Self::AuthInt,
-            token => Self::Other(value.slice_ref(token)),
+            _ => Self::Other(value),
         }
     }
 }
@@ -1127,11 +1127,7 @@ mod test {
                 assert!(!stale);
                 assert_eq!(
                     qop,
-                    vec![
-                        QopOption::Auth,
-                        QopOption::AuthInt,
-                        QopOption::Other(BytesStr::from_static("AuTh-Int")),
-                    ]
+                    vec![QopOption::Auth, QopOption::AuthInt, QopOption::AuthInt,]
                 );
                 assert!(!userhash);
                 assert!(other.is_empty());

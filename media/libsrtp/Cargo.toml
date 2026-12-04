@@ -20,7 +20,8 @@ dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] 
 vendored = ["openssl/vendored", "openssl-sys/vendored"]
 
 [build-dependencies]
-bindgen = "0.73"
+# prettyplease feature is incompatible with bindgen 0.73.2: rust-lang/rust-bindgen#3551
+bindgen = { version = "0.73", default-features = false, features = ["logging", "runtime"] }
 cmake = "0.1"
 
 [lints]
