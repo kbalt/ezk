@@ -278,8 +278,14 @@ async fn scenario(reject_retry: bool) {
         );
         if reject_retry {
             match result {
-                Err(MakeCallError::Auth(DigestError::FailedToAuthenticate(realms))) => {
-                    assert_eq!(realms.as_slice(), [REALM]);
+                Err(MakeCallError::Auth(DigestError::FailedToAuthenticate(failed))) => {
+                    assert!(
+                        matches!(
+                            failed.as_slice(),
+                            [(realm, DigestError::RejectedCredentials)] if realm == REALM
+                        ),
+                        "{failed:?}"
+                    );
                 }
                 Err(error) => panic!("expected authentication failure, got {error:?}"),
                 Ok(_) => panic!("repeated challenge must fail authentication"),

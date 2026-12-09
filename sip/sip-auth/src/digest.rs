@@ -15,18 +15,30 @@ const MAX_STALE_COUNT: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DigestError {
-    #[error("failed to authenticate realms: {0:?}")]
-    FailedToAuthenticate(Vec<BytesStr>),
+    #[error("failed to authenticate: {}", format_failed_realms(.0))]
+    FailedToAuthenticate(Vec<(BytesStr, DigestError)>),
     #[error("encountered unsupported algorithm {0}")]
     UnsupportedAlgorithm(BytesStr),
-    #[error("missing credentials for realm {0}")]
-    MissingCredentials(BytesStr),
     #[error("unsupported qop")]
     UnsupportedQop,
+    #[error("missing credentials")]
+    MissingCredentials,
+    #[error("credentials rejected")]
+    RejectedCredentials,
+    #[error("too many stale challenges")]
+    TooManyStaleChallenges,
     #[error("response contains no challenges to solve")]
     NoChallenges,
     #[error(transparent)]
     Header(HeaderError),
+}
+
+fn format_failed_realms(failed: &[(BytesStr, DigestError)]) -> String {
+    failed
+        .iter()
+        .map(|(realm, error)| format!("{realm} ({error})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A HashMap wrapper that holds credentials mapped to their respective realm
@@ -105,13 +117,13 @@ pub struct DigestAuthenticator {
     pub reject_md5: bool,
 }
 
-/// Challenges of one header kind for one realm, only the topmost supported one is answered
+/// Digest challenges of one header kind for one realm, only the topmost supported one is answered
 ///
 /// https://www.rfc-editor.org/rfc/rfc8760.html#section-2.4
 struct ChallengedRealm {
     is_proxy: bool,
     realm: BytesStr,
-    challenges: Vec<AuthChallenge>,
+    challenges: Vec<DigestChallenge>,
 }
 
 /// Solved challenge of a realm, used to authorize every following request
@@ -220,22 +232,19 @@ impl ClientAuthenticator for DigestAuthenticator {
             return Err(DigestError::NoChallenges);
         }
 
-        let mut failed_realms = vec![];
+        let mut failed_realms: Vec<(BytesStr, DigestError)> = vec![];
 
-        'outer: for challenged_realm in challenged_realms {
-            for challenge in challenged_realm.challenges {
-                let AuthChallenge::Digest(challenge) = challenge else {
-                    continue;
-                };
+        for challenged_realm in challenged_realms {
+            let ChallengedRealm {
+                is_proxy,
+                realm,
+                challenges,
+            } = challenged_realm;
 
-                match self.handle_challenge(challenged_realm.is_proxy, challenge) {
-                    Ok(()) => continue 'outer,
-                    Err(e) => log::warn!("failed to handle challenge {e}"),
-                }
-            }
-
-            if !failed_realms.contains(&challenged_realm.realm) {
-                failed_realms.push(challenged_realm.realm);
+            if let Err(error) = self.handle_challenged_realm(is_proxy, challenges)
+                && !failed_realms.iter().any(|(failed, _)| failed == &realm)
+            {
+                failed_realms.push((realm, error));
             }
         }
 
@@ -280,27 +289,46 @@ impl DigestAuthenticator {
             .unwrap_or_default();
 
         for challenge in challenges {
-            let realm = match &challenge {
-                AuthChallenge::Digest(digest_challenge) => &digest_challenge.realm,
-                AuthChallenge::Other(..) => {
-                    continue;
-                }
+            let AuthChallenge::Digest(challenge) = challenge else {
+                continue;
             };
 
             if let Some(challenged_realm) = dst.iter_mut().find(|challenged_realm| {
-                challenged_realm.is_proxy == is_proxy && &challenged_realm.realm == realm
+                challenged_realm.is_proxy == is_proxy && challenged_realm.realm == challenge.realm
             }) {
                 challenged_realm.challenges.push(challenge);
             } else {
                 dst.push(ChallengedRealm {
                     is_proxy,
-                    realm: realm.clone(),
+                    realm: challenge.realm.clone(),
                     challenges: vec![challenge],
                 });
             }
         }
 
         Ok(())
+    }
+
+    /// Answer the topmost supported challenge of a realm, unsupported ones are skipped
+    fn handle_challenged_realm(
+        &mut self,
+        is_proxy: bool,
+        challenges: Vec<DigestChallenge>,
+    ) -> Result<(), DigestError> {
+        let mut unsupported = None;
+
+        for challenge in challenges {
+            match self.handle_challenge(is_proxy, challenge) {
+                Err(
+                    error @ (DigestError::UnsupportedAlgorithm(_) | DigestError::UnsupportedQop),
+                ) => {
+                    unsupported = Some(error);
+                }
+                result => return result,
+            }
+        }
+
+        Err(unsupported.unwrap_or(DigestError::NoChallenges))
     }
 
     fn handle_challenge(
@@ -323,13 +351,13 @@ impl DigestAuthenticator {
         let nonce_changed = self.responses[i].nonce != challenge.nonce;
 
         if !challenge.stale && !nonce_changed {
-            return Err(DigestError::FailedToAuthenticate(vec![challenge.realm]));
+            return Err(DigestError::RejectedCredentials);
         }
 
         let stale_count = self.responses[i].stale_count + 1;
 
         if stale_count >= MAX_STALE_COUNT {
-            return Err(DigestError::FailedToAuthenticate(vec![challenge.realm]));
+            return Err(DigestError::TooManyStaleChallenges);
         }
 
         if nonce_changed {
@@ -394,7 +422,7 @@ impl DigestAuthenticator {
         let digest_user = self
             .credentials
             .get_for_realm(&challenge.realm)
-            .ok_or_else(|| DigestError::MissingCredentials(challenge.realm.clone()))?;
+            .ok_or(DigestError::MissingCredentials)?;
 
         let cnonce = BytesStr::from(uuid::Uuid::new_v4().simple().to_string());
 
@@ -748,7 +776,12 @@ mod test {
         );
 
         // a rejection by the registrar leaves the proxy credentials in place
-        assert_failed_realm(reject(&mut authenticator, stale_challenge("u1", false)));
+        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("u1", false)));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::RejectedCredentials),
+            "{cause:?}"
+        );
         let request =
             authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         assert_eq!(
@@ -796,12 +829,116 @@ mod test {
         );
         headers.insert_type(Name::PROXY_AUTHENTICATE, &AuthChallenge::Digest(challenge));
 
-        match reject_with_headers(&mut authenticator, &headers) {
-            Err(DigestError::FailedToAuthenticate(realms)) => {
-                assert_eq!(realms, vec![BytesStr::from_static("other.org")])
-            }
-            other => panic!("expected FailedToAuthenticate, got {other:?}"),
-        }
+        let (realm, cause) = failed_realm(reject_with_headers(&mut authenticator, &headers));
+        assert_eq!(realm, "other.org");
+        assert!(
+            matches!(cause, DigestError::MissingCredentials),
+            "{cause:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_algorithm_is_reported() {
+        let mut authenticator = test_authenticator();
+
+        let result = reject(
+            &mut authenticator,
+            challenge(AlgorithmValue::Other("SHA-3".into()), vec![]),
+        );
+
+        let (realm, cause) = failed_realm(result);
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(&cause, DigestError::UnsupportedAlgorithm(algorithm) if algorithm == "SHA-3"),
+            "{cause:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_challenge_is_skipped_for_the_next_supported_one() {
+        let mut authenticator = test_authenticator();
+
+        let mut headers = Headers::new();
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(DigestChallenge {
+                nonce: "x1".into(),
+                ..challenge(AlgorithmValue::Other("SHA-3".into()), vec![])
+            }),
+        );
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(stale_challenge("m1", false)),
+        );
+
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "m1");
+    }
+
+    #[test]
+    fn rejected_credentials_are_not_retried_with_a_fallback_challenge() {
+        let mut authenticator = test_authenticator();
+
+        let mut headers = Headers::new();
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(DigestChallenge {
+                nonce: "s1".into(),
+                ..challenge(AlgorithmValue::SHA256, vec![QopOption::Auth])
+            }),
+        );
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(stale_challenge("m1", false)),
+        );
+
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "s1");
+
+        let (realm, cause) = failed_realm(reject_with_headers(&mut authenticator, &headers));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::RejectedCredentials),
+            "{cause:?}"
+        );
+    }
+
+    #[test]
+    fn failed_realms_are_reported_with_their_cause() {
+        let mut authenticator = test_authenticator();
+
+        let mut headers = Headers::new();
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(DigestChallenge {
+                realm: "other.org".into(),
+                ..stale_challenge("o1", false)
+            }),
+        );
+        headers.insert_type(
+            Name::WWW_AUTHENTICATE,
+            &AuthChallenge::Digest(challenge(AlgorithmValue::Other("SHA-3".into()), vec![])),
+        );
+
+        let result = reject_with_headers(&mut authenticator, &headers);
+        assert_eq!(
+            result.as_ref().unwrap_err().to_string(),
+            "failed to authenticate: other.org (missing credentials), example.org (encountered unsupported algorithm SHA-3)"
+        );
+
+        let failed = failed_realms(result);
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    (other, DigestError::MissingCredentials),
+                    (example, DigestError::UnsupportedAlgorithm(algorithm))
+                ] if other == "other.org" && example == "example.org" && algorithm == "SHA-3"
+            ),
+            "{failed:?}"
+        );
     }
 
     fn stale_challenge(nonce: &str, stale: bool) -> DigestChallenge {
@@ -812,13 +949,17 @@ mod test {
         }
     }
 
-    fn assert_failed_realm(result: Result<(), DigestError>) {
+    fn failed_realms(result: Result<(), DigestError>) -> Vec<(BytesStr, DigestError)> {
         match result {
-            Err(DigestError::FailedToAuthenticate(realms)) => {
-                assert_eq!(realms, vec![BytesStr::from_static("example.org")])
-            }
+            Err(DigestError::FailedToAuthenticate(failed)) => failed,
             other => panic!("expected FailedToAuthenticate, got {other:?}"),
         }
+    }
+
+    fn failed_realm(result: Result<(), DigestError>) -> (BytesStr, DigestError) {
+        let mut failed = failed_realms(result);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        failed.remove(0)
     }
 
     #[test]
@@ -828,7 +969,12 @@ mod test {
         reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
         authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
 
-        assert_failed_realm(reject(&mut authenticator, stale_challenge("n1", false)));
+        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n1", false)));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::RejectedCredentials),
+            "{cause:?}"
+        );
     }
 
     #[test]
@@ -877,7 +1023,12 @@ mod test {
             assert_eq!(retry.nonce, nonce);
         }
 
-        assert_failed_realm(reject(&mut authenticator, stale_challenge("n4", true)));
+        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n4", true)));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::TooManyStaleChallenges),
+            "{cause:?}"
+        );
     }
 
     #[test]
@@ -910,7 +1061,12 @@ mod test {
             );
         }
 
-        assert_failed_realm(reject(&mut authenticator, stale_challenge("n6", true)));
+        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n6", true)));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::TooManyStaleChallenges),
+            "{cause:?}"
+        );
     }
 
     #[test]
