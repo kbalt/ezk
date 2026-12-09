@@ -11,10 +11,10 @@ pub use digest::{DigestAuthenticator, DigestCredentials, DigestError, DigestUser
 pub trait ClientAuthenticator {
     type Error: Error + Debug;
 
-    /// Modify a request's header to add the required authorization
+    /// Add the authorization for this request, must be called for every request sent
     ///
     /// Implementations like Digest will do nothing here before receiving a rejection response
-    fn authorize_request(&mut self, request: &mut Headers);
+    fn authorize_request(&mut self, request: RequestPartsMut<'_>);
 
     /// Handle a rejection request
     ///
@@ -31,6 +31,13 @@ pub trait ClientAuthenticator {
 pub struct RequestParts<'s> {
     pub line: &'s RequestLine,
     pub headers: &'s Headers,
+    pub body: &'s [u8],
+}
+
+/// Request that gets authorized
+pub struct RequestPartsMut<'s> {
+    pub line: &'s RequestLine,
+    pub headers: &'s mut Headers,
     pub body: &'s [u8],
 }
 

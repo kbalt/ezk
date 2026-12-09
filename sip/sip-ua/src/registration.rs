@@ -3,7 +3,7 @@ use crate::{
     MediaBackend,
     outbound_call::{MakeCallError, OutboundCall},
 };
-use sip_auth::{ClientAuthenticator, RequestParts, ResponseParts};
+use sip_auth::{ClientAuthenticator, RequestParts, RequestPartsMut, ResponseParts};
 use sip_core::{
     Endpoint,
     transport::{TargetTransportInfo, TransportState},
@@ -353,7 +353,11 @@ async fn register<A: ClientAuthenticator>(
     loop {
         let mut request = registration.create_register(remove_binding);
         request.headers.insert_named(endpoint.allowed());
-        authenticator.authorize_request(&mut request.headers);
+        authenticator.authorize_request(RequestPartsMut {
+            line: &request.line,
+            headers: &mut request.headers,
+            body: &request.body,
+        });
 
         let mut transaction = endpoint
             .send_request(request, target_transport_info)

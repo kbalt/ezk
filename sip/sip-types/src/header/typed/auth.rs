@@ -274,9 +274,16 @@ const CHARSET: &AsciiSet = &NON_ALPHANUMERIC
 
 impl Username {
     /// Create a new [`Username`]
+    pub fn new(username: BytesStr) -> Self {
+        Username::Username(username)
+    }
+
+    /// Create a new [`Username`]
     ///
     /// Determines the variant and encodes non ascii usernames with utf8 percentage encoding.
-    pub fn new(username: BytesStr) -> Self {
+    ///
+    /// This is usually not SIP compliant and should be avoided.
+    pub fn new_encoded(username: BytesStr) -> Self {
         let maybe_encoded = utf8_percent_encode(&username, CHARSET).into();
 
         match maybe_encoded {
@@ -489,7 +496,7 @@ impl From<BytesStr> for Algorithm {
         if let Some((version, algorithm)) = value.split_once('-') {
             // 5 characters, starting with case-insensitive "AKAv", followed by single-digit number
             if version.len() == 5
-                && version[0..4].eq_ignore_ascii_case("AKAv")
+                && version.starts_with("AKAv")
                 && version.as_bytes()[4].is_ascii_digit()
             {
                 return Algorithm::AkaNamespace((
@@ -1275,6 +1282,30 @@ mod test {
     }
 
     #[test]
+    fn print_digest_response_nonce_count_lowercase_hex() {
+        let digest = AuthResponse::Digest(DigestResponse {
+            username: Username::new("alice".into()),
+            realm: BytesStr::from_static("example.com"),
+            nonce: BytesStr::from_static("abc123"),
+            uri: BytesStr::from_static("sip:bob@example.com"),
+            response: BytesStr::from_static("00000000000000000000000000000000"),
+            algorithm: Algorithm::AlgorithmValue(AlgorithmValue::MD5),
+            opaque: None,
+            qop_response: Some(QopResponse {
+                qop: QopOption::Auth,
+                cnonce: BytesStr::from_static("def456"),
+                nc: 0xabc,
+            }),
+            userhash: false,
+            other: vec![],
+        });
+
+        let expected = r#"Digest username="alice", realm="example.com", nonce="abc123", uri="sip:bob@example.com", response="00000000000000000000000000000000", algorithm=MD5, qop=auth, cnonce="def456", nc=00000abc"#;
+
+        assert_eq!(expected, digest.default_print_ctx().to_string());
+    }
+
+    #[test]
     fn parse_qop_auth_int_digest_response() {
         let input = BytesStr::from_static(
             r#"Digest username="alice", realm="example.com", nonce="abc123", uri="sip:bob@example.com", response="00000000000000000000000000000000", qop="auth-int", cnonce="def456", nc=00000001"#,
@@ -1368,7 +1399,7 @@ mod test {
     fn test_username_encoding_spaces() {
         let name_str = "Oh Long Johnson";
 
-        let username = Username::new(name_str.into()).to_string();
+        let username = Username::new_encoded(name_str.into()).to_string();
 
         assert_eq!(username, "username*=UTF-8''Oh%20Long%20Johnson")
     }

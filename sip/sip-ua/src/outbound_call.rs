@@ -93,7 +93,11 @@ impl<M: MediaBackend> OutboundCall<M> {
                 attach_sdp(&mut invite, offer_sdp);
             }
 
-            authenticator.authorize_request(&mut invite.headers);
+            authenticator.authorize_request(sip_auth::RequestPartsMut {
+                line: &invite.line,
+                headers: &mut invite.headers,
+                body: &invite.body,
+            });
 
             initiator.send_invite(invite).await?;
 
