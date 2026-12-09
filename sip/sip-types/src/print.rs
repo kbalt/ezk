@@ -3,6 +3,7 @@
 use crate::method::Method;
 use std::fmt;
 use std::fmt::Formatter;
+use std::fmt::Write;
 use std::ops::Deref;
 
 /// Context in which an URI is being printed
@@ -78,6 +79,29 @@ pub trait Print {
 impl<T: fmt::Display> Print for T {
     fn print(&self, f: &mut fmt::Formatter<'_>, _: PrintCtx<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+/// Print a value as a quoted-string, escaping `"` and `\` as quoted-pairs
+pub(crate) fn quoted(value: &str) -> impl fmt::Display + '_ {
+    Quoted(value)
+}
+
+struct Quoted<'a>(&'a str);
+
+impl fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_char('"')?;
+
+        for c in self.0.chars() {
+            if matches!(c, '"' | '\\') {
+                f.write_char('\\')?;
+            }
+
+            f.write_char(c)?;
+        }
+
+        f.write_char('"')
     }
 }
 

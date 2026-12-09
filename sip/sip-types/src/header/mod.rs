@@ -38,6 +38,9 @@ pub trait DecodeValues: Sized {
 /// Simplified parse trait which plays nicer with nom parsers. Should be implemented
 /// by any header that only cares about a single header value.
 pub trait HeaderParse: Sized {
+    /// Rows that fail to parse are skipped by `Vec<Self>`
+    const SKIP_MALFORMED_ROWS: bool = false;
+
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self>;
 }
 

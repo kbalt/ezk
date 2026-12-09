@@ -1,7 +1,7 @@
 use crate::header::headers::OneOrMore;
 use crate::header::{ExtendValues, HeaderParse};
-use crate::parse::{parse_quoted, token, whitespace};
-use crate::print::{AppendCtx, Print, PrintCtx};
+use crate::parse::{parse_quoted, token, unquote, whitespace};
+use crate::print::{AppendCtx, Print, PrintCtx, quoted};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use bytesstr::BytesStr;
@@ -31,7 +31,7 @@ pub struct AuthParam {
 
 impl fmt::Display for AuthParam {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, r#"{}="{}""#, self.name, self.value)
+        write!(f, "{}={}", self.name, quoted(&self.value))
     }
 }
 
@@ -40,13 +40,16 @@ impl AuthParam {
         move |i| {
             map(
                 ws((
-                    take_while(token),
+                    take_while1(token),
                     tag("="),
-                    alt((parse_quoted, take_while(token))),
+                    alt((
+                        map(parse_quoted, |value| unquote(src, value)),
+                        map(take_while(token), |value| BytesStr::from_parse(src, value)),
+                    )),
                 )),
                 move |(name, _, value)| AuthParam {
                     name: BytesStr::from_parse(src, name),
-                    value: BytesStr::from_parse(src, value),
+                    value,
                 },
             )
             .parse(i)
@@ -62,13 +65,19 @@ pub enum AuthChallenge {
 }
 
 impl HeaderParse for AuthChallenge {
+    /// Every row is a challenge of its own and is ignored when it cannot be understood
+    ///
+    /// https://www.rfc-editor.org/rfc/rfc8760.html#section-2.4
+    const SKIP_MALFORMED_ROWS: bool = true;
+
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map_res(
             parse_auth_params(src),
             |(scheme, params)| -> anyhow::Result<Self> {
-                match scheme.as_ref() {
-                    "Digest" => Ok(Self::Digest(DigestChallenge::from_auth_params(params)?)),
-                    _ => Ok(Self::Other(Auth { scheme, params })),
+                if scheme.eq_ignore_ascii_case("Digest") {
+                    Ok(Self::Digest(DigestChallenge::from_auth_params(params)?))
+                } else {
+                    Ok(Self::Other(Auth { scheme, params }))
                 }
             },
         )
@@ -134,7 +143,9 @@ impl DigestChallenge {
                     param
                         .value
                         .split(',')
-                        .map(|v| QopOption::from(param.value.slice_ref(v.trim()))),
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| QopOption::from(param.value.slice_ref(v))),
                 ),
                 "userhash" => userhash = param.value.eq_ignore_ascii_case("true"),
                 _ => other.push(param),
@@ -169,16 +180,17 @@ impl Print for DigestChallenge {
     fn print(&self, f: &mut fmt::Formatter<'_>, _ctx: PrintCtx<'_>) -> fmt::Result {
         write!(
             f,
-            r#"Digest realm="{}", nonce="{}""#,
-            self.realm, self.nonce,
+            "Digest realm={}, nonce={}",
+            quoted(&self.realm),
+            quoted(&self.nonce),
         )?;
 
         if let Some(domain) = &self.domain {
-            write!(f, r#", domain="{domain}""#)?;
+            write!(f, ", domain={}", quoted(domain))?;
         }
 
         if let Some(opaque) = &self.opaque {
-            write!(f, r#", opaque="{opaque}""#)?;
+            write!(f, ", opaque={}", quoted(opaque))?;
         }
 
         if self.stale {
@@ -219,13 +231,19 @@ pub enum AuthResponse {
 }
 
 impl HeaderParse for AuthResponse {
+    /// Every row is a set of credentials of its own
+    ///
+    /// https://www.rfc-editor.org/rfc/rfc3261.html#section-7.3.1
+    const SKIP_MALFORMED_ROWS: bool = true;
+
     fn parse<'i>(src: &'i Bytes, i: &'i str) -> IResult<&'i str, Self> {
         map_res(
             parse_auth_params(src),
             |(scheme, params)| -> anyhow::Result<Self> {
-                match scheme.as_ref() {
-                    "Digest" => Ok(Self::Digest(DigestResponse::from_auth_params(params)?)),
-                    _ => Ok(Self::Other(Auth { scheme, params })),
+                if scheme.eq_ignore_ascii_case("Digest") {
+                    Ok(Self::Digest(DigestResponse::from_auth_params(params)?))
+                } else {
+                    Ok(Self::Other(Auth { scheme, params }))
                 }
             },
         )
@@ -301,7 +319,7 @@ impl Display for Username {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Username::Username(username) => {
-                write!(f, r#"username="{username}""#)
+                write!(f, "username={}", quoted(username))
             }
             Username::UsernameNonASCII(username_non_ascii) => {
                 write!(f, r#"username*={username_non_ascii}"#)
@@ -420,21 +438,27 @@ impl Print for DigestResponse {
     fn print(&self, f: &mut fmt::Formatter<'_>, _ctx: PrintCtx<'_>) -> fmt::Result {
         write!(
             f,
-            r#"Digest {}, realm="{}", nonce="{}", uri="{}", response="{}""#,
-            self.username, self.realm, self.nonce, self.uri, self.response
+            "Digest {}, realm={}, nonce={}, uri={}, response={}",
+            self.username,
+            quoted(&self.realm),
+            quoted(&self.nonce),
+            quoted(&self.uri),
+            quoted(&self.response)
         )?;
 
         write!(f, ", algorithm={}", self.algorithm)?;
 
         if let Some(opaque) = &self.opaque {
-            write!(f, r#", opaque="{opaque}""#)?;
+            write!(f, ", opaque={}", quoted(opaque))?;
         }
 
         if let Some(qop_response) = &self.qop_response {
             write!(
                 f,
-                r#", qop={}, cnonce="{}", nc={:08x}"#,
-                qop_response.qop, qop_response.cnonce, qop_response.nc
+                ", qop={}, cnonce={}, nc={:08x}",
+                qop_response.qop,
+                quoted(&qop_response.cnonce),
+                qop_response.nc
             )?;
         }
 
@@ -602,17 +626,18 @@ fn parse_auth_params(
 ) -> impl Fn(&str) -> IResult<&str, (BytesStr, Vec<AuthParam>)> + '_ {
     move |i| {
         (
-            map(take_while1(|c| !whitespace(c)), |scheme| {
+            map(take_while1(token), |scheme| {
                 BytesStr::from_parse(src, scheme)
             }),
             preceded(
-                take_while(whitespace),
+                take_while1(whitespace),
                 map(
                     (
                         AuthParam::parse(src),
-                        many0(map(ws((tag(","), AuthParam::parse(src))), |(_, scheme)| {
-                            scheme
-                        })),
+                        many0(preceded(
+                            ws((tag(","), take_while(|c| c == ',' || whitespace(c)))),
+                            AuthParam::parse(src),
+                        )),
                     ),
                     |(first_param, mut v)| {
                         v.insert(0, first_param);
@@ -1423,5 +1448,180 @@ mod test {
         let username = Username::new(name_str.into()).to_string();
 
         assert_eq!(username, r#"username="!#$&+-.^_`|~""#)
+    }
+
+    fn challenges(rows: &[&str]) -> Result<Vec<AuthChallenge>, crate::header::HeaderError> {
+        let mut headers = Headers::new();
+
+        for row in rows {
+            headers.insert(Name::WWW_AUTHENTICATE, *row);
+        }
+
+        headers.get::<Vec<AuthChallenge>>(Name::WWW_AUTHENTICATE)
+    }
+
+    fn digest_challenge(row: &str) -> DigestChallenge {
+        match challenges(&[row]).unwrap().remove(0) {
+            AuthChallenge::Digest(challenge) => challenge,
+            other => panic!("expected a digest challenge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scheme_is_case_insensitive() {
+        for row in [
+            r#"digest realm="example.org", nonce="abc""#,
+            r#"DIGEST realm="example.org", nonce="abc""#,
+        ] {
+            assert_eq!(digest_challenge(row).nonce, "abc");
+        }
+
+        let mut headers = Headers::new();
+        headers.insert(
+            Name::AUTHORIZATION,
+            r#"digest username="alice", realm="r", nonce="n", uri="sip:r", response="00""#,
+        );
+        let response = headers.get::<AuthResponse>(Name::AUTHORIZATION).unwrap();
+        assert!(matches!(response, AuthResponse::Digest(_)));
+    }
+
+    #[test]
+    fn quoted_pairs_are_unquoted() {
+        let challenge = digest_challenge(r#"Digest realm="a\"b", nonce="n\\", qop="auth""#);
+        assert_eq!(challenge.realm, "a\"b");
+        assert_eq!(challenge.nonce, "n\\");
+        assert_eq!(challenge.qop, vec![QopOption::Auth]);
+
+        // https://www.rfc-editor.org/rfc/rfc7235.html#section-4.1
+        let challenges = challenges(&[
+            r#"Newauth realm="apps", type=1, title="Login to \"apps\"", Basic realm="simple""#,
+        ])
+        .unwrap();
+        let [AuthChallenge::Other(newauth), AuthChallenge::Other(basic)] = challenges.as_slice()
+        else {
+            panic!("{challenges:?}");
+        };
+        assert_eq!(newauth.scheme, "Newauth");
+        assert_eq!(newauth.params[2].value, "Login to \"apps\"");
+        assert_eq!(basic.scheme, "Basic");
+        assert_eq!(basic.params[0].value, "simple");
+    }
+
+    #[test]
+    fn quoted_values_are_escaped_when_printed() {
+        let challenge = AuthChallenge::Digest(DigestChallenge {
+            realm: "a\"b".into(),
+            domain: None,
+            nonce: "n\\".into(),
+            opaque: None,
+            stale: false,
+            algorithm: Algorithm::AlgorithmValue(AlgorithmValue::MD5),
+            qop: vec![],
+            userhash: false,
+            other: vec![AuthParam {
+                name: "ext".into(),
+                value: "x\\y".into(),
+            }],
+        });
+
+        let printed = challenge.default_print_ctx().to_string();
+        assert_eq!(
+            printed,
+            r#"Digest realm="a\"b", nonce="n\\", algorithm=MD5, ext="x\\y""#
+        );
+
+        let parsed = digest_challenge(&printed);
+        assert_eq!(parsed.realm, "a\"b");
+        assert_eq!(parsed.nonce, "n\\");
+        assert_eq!(parsed.other[0].value, "x\\y");
+
+        let response = AuthResponse::Digest(DigestResponse {
+            username: Username::new("al\"ice".into()),
+            realm: "r".into(),
+            nonce: "n".into(),
+            uri: "sip:r".into(),
+            response: "00".into(),
+            algorithm: Algorithm::AlgorithmValue(AlgorithmValue::MD5),
+            opaque: None,
+            qop_response: Some(QopResponse {
+                qop: QopOption::Auth,
+                cnonce: "c\\".into(),
+                nc: 1,
+            }),
+            userhash: false,
+            other: vec![],
+        });
+
+        let printed = response.default_print_ctx().to_string();
+        assert_eq!(
+            printed,
+            r#"Digest username="al\"ice", realm="r", nonce="n", uri="sip:r", response="00", algorithm=MD5, qop=auth, cnonce="c\\", nc=00000001"#
+        );
+
+        let mut headers = Headers::new();
+        headers.insert(Name::AUTHORIZATION, printed);
+        let AuthResponse::Digest(parsed) =
+            headers.get::<AuthResponse>(Name::AUTHORIZATION).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(parsed.username, Username::new("al\"ice".into()));
+        assert_eq!(parsed.qop_response.unwrap().cnonce, "c\\");
+    }
+
+    #[test]
+    fn empty_quoted_strings_are_accepted() {
+        let challenge = digest_challenge(
+            r#"Digest realm="", nonce="n", opaque="", qop="auth", algorithm=SHA-256"#,
+        );
+        assert_eq!(challenge.realm, "");
+        assert_eq!(challenge.opaque.as_deref(), Some(""));
+        assert_eq!(challenge.qop, vec![QopOption::Auth]);
+        assert_eq!(
+            challenge.algorithm,
+            Algorithm::AlgorithmValue(AlgorithmValue::SHA256)
+        );
+
+        let challenge = digest_challenge(r#"Digest realm="r", nonce="n", qop="", algorithm=MD5"#);
+        assert!(challenge.qop.is_empty());
+    }
+
+    #[test]
+    fn malformed_challenge_row_is_an_error() {
+        // a stray word is not a scheme, so the row is malformed as a whole
+        assert!(challenges(&[r#"Digest realm="r", nonce="n", stale, qop="auth""#]).is_err());
+        assert!(challenges(&[r#"Negotiate, Digest realm="r", nonce="n""#]).is_err());
+        assert!(challenges(&[r#"Digest realm="r""#]).is_err());
+        assert!(challenges(&[r#"Digest realm="r"; nonce="n""#]).is_err());
+
+        // unless another row holds a usable challenge
+        let challenges = challenges(&[
+            r#"Negotiate"#,
+            r#"Digest realm="r", nonce="n", stale, qop="auth""#,
+            r#"Digest realm="r", nonce="n", qop="auth""#,
+        ])
+        .unwrap();
+        assert!(
+            matches!(challenges.as_slice(), [AuthChallenge::Digest(challenge)] if challenge.qop == [QopOption::Auth])
+        );
+    }
+
+    #[test]
+    fn empty_list_elements_are_skipped() {
+        // https://www.rfc-editor.org/rfc/rfc7230.html#section-7
+        let challenge =
+            digest_challenge(r#"Digest realm="r", nonce="n", , qop="auth", algorithm=SHA-256,"#);
+        assert_eq!(challenge.qop, vec![QopOption::Auth]);
+        assert_eq!(
+            challenge.algorithm,
+            Algorithm::AlgorithmValue(AlgorithmValue::SHA256)
+        );
+
+        let challenges =
+            challenges(&[r#"Digest realm="a", nonce="1", , Basic realm="b""#]).unwrap();
+        assert!(matches!(
+            challenges.as_slice(),
+            [AuthChallenge::Digest(_), AuthChallenge::Other(_)]
+        ));
     }
 }
