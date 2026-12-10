@@ -10,9 +10,6 @@ use sip_types::print::{AppendCtx, PrintCtx, UriContext};
 use sip_types::{Headers, Name};
 use std::collections::HashMap;
 
-/// Stale rejections of one request, per realm, at which authentication is given up
-const MAX_STALE_COUNT: u32 = 3;
-
 #[derive(Debug, thiserror::Error)]
 pub enum DigestError {
     #[error("failed to authenticate: {}", format_failed_realms(.0))]
@@ -25,8 +22,6 @@ pub enum DigestError {
     MissingCredentials,
     #[error("credentials rejected")]
     RejectedCredentials,
-    #[error("too many stale challenges")]
-    TooManyStaleChallenges,
     #[error("response contains no challenges to solve")]
     NoChallenges,
     #[error(transparent)]
@@ -108,8 +103,6 @@ impl DigestUser {
 pub struct DigestAuthenticator {
     pub credentials: DigestCredentials,
     responses: Vec<ResponseEntry>,
-    /// Set by a handled rejection until the retried request is authorized
-    retrying: bool,
 
     /// Respond with qop `Auth` when a challenge does not contain qop field (RFC8760 Section 2.6). Is false by default
     pub enforce_qop: bool,
@@ -139,22 +132,12 @@ struct ResponseEntry {
     /// `nc` counts how often the nonce has been used
     qop_response: Option<QopResponse>,
     userhash: bool,
-    /// Stale rejections received for the current request
-    stale_count: u32,
 }
 
 impl ClientAuthenticator for DigestAuthenticator {
     type Error = DigestError;
 
     fn authorize_request(&mut self, request: RequestPartsMut<'_>) {
-        if !self.retrying {
-            for entry in &mut self.responses {
-                entry.stale_count = 0;
-            }
-        }
-
-        self.retrying = false;
-
         let ctx = PrintCtx {
             method: Some(&request.line.method),
             uri: Some(UriContext::ReqUri),
@@ -252,8 +235,6 @@ impl ClientAuthenticator for DigestAuthenticator {
             return Err(DigestError::FailedToAuthenticate(failed_realms));
         }
 
-        self.retrying = true;
-
         Ok(())
     }
 }
@@ -263,7 +244,6 @@ impl DigestAuthenticator {
         Self {
             credentials,
             responses: vec![],
-            retrying: false,
             enforce_qop: false,
             reject_md5: false,
         }
@@ -354,20 +334,8 @@ impl DigestAuthenticator {
             return Err(DigestError::RejectedCredentials);
         }
 
-        let stale_count = self.responses[i].stale_count + 1;
-
-        if stale_count >= MAX_STALE_COUNT {
-            return Err(DigestError::TooManyStaleChallenges);
-        }
-
         if nonce_changed {
-            let entry = self.handle_digest_challenge(challenge, is_proxy)?;
-            self.responses[i] = ResponseEntry {
-                stale_count,
-                ..entry
-            };
-        } else {
-            self.responses[i].stale_count = stale_count;
+            self.responses[i] = self.handle_digest_challenge(challenge, is_proxy)?;
         }
 
         Ok(())
@@ -484,7 +452,6 @@ impl DigestAuthenticator {
             opaque: challenge.opaque,
             qop_response,
             userhash: challenge.userhash,
-            stale_count: 0,
         })
     }
 }
@@ -1012,65 +979,6 @@ mod test {
         let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         assert_eq!(retry.nonce, "n2");
         assert_eq!(retry.qop_response.unwrap().nc, 1);
-    }
-
-    #[test]
-    fn stale_rejections_are_capped_per_request() {
-        let mut authenticator = test_authenticator();
-
-        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
-        authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-
-        for nonce in ["n2", "n3"] {
-            reject(&mut authenticator, stale_challenge(nonce, true)).unwrap();
-            let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-            assert_eq!(retry.nonce, nonce);
-        }
-
-        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n4", true)));
-        assert_eq!(realm, "example.org");
-        assert!(
-            matches!(cause, DigestError::TooManyStaleChallenges),
-            "{cause:?}"
-        );
-    }
-
-    #[test]
-    fn stale_count_resets_with_a_new_request() {
-        let mut authenticator = test_authenticator();
-
-        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
-        authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-
-        for nonce in ["n2", "n3"] {
-            reject(&mut authenticator, stale_challenge(nonce, true)).unwrap();
-            authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-        }
-
-        // the request got through, the next one starts with a fresh stale count
-        authorize(
-            &mut authenticator,
-            Method::INVITE,
-            "sip:bob@example.org",
-            &[],
-        );
-
-        for nonce in ["n4", "n5"] {
-            reject(&mut authenticator, stale_challenge(nonce, true)).unwrap();
-            authorize(
-                &mut authenticator,
-                Method::INVITE,
-                "sip:bob@example.org",
-                &[],
-            );
-        }
-
-        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n6", true)));
-        assert_eq!(realm, "example.org");
-        assert!(
-            matches!(cause, DigestError::TooManyStaleChallenges),
-            "{cause:?}"
-        );
     }
 
     #[test]
