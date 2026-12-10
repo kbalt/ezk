@@ -4,7 +4,7 @@ use crate::Name;
 use crate::code::StatusCode;
 use crate::method::Method;
 use crate::parse::{Parse, token, whitespace};
-use crate::print::{AppendCtx, Print, PrintCtx};
+use crate::print::{AppendCtx, Print, PrintCtx, UriContext};
 use crate::uri::SipUri;
 use anyhow::Result;
 use bytes::Bytes;
@@ -135,7 +135,8 @@ pub struct RequestLine {
 }
 
 impl Print for RequestLine {
-    fn print(&self, f: &mut fmt::Formatter<'_>, ctx: PrintCtx<'_>) -> fmt::Result {
+    fn print(&self, f: &mut fmt::Formatter<'_>, mut ctx: PrintCtx<'_>) -> fmt::Result {
+        ctx.uri = Some(UriContext::ReqUri);
         write!(f, "{} {} SIP/2.0", self.method, self.uri.print_ctx(ctx))
     }
 }
@@ -366,5 +367,29 @@ impl<'i> Iterator for PullParser<'i> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn request_line_omits_uri_headers() {
+        let line = RequestLine {
+            method: Method::INVITE,
+            uri: "sip:bob@example.org;transport=tcp?Subject=hello"
+                .parse()
+                .unwrap(),
+        };
+        let expected = "INVITE sip:bob@example.org;transport=tcp SIP/2.0";
+
+        assert_eq!(line.print_ctx(PrintCtx::default()).to_string(), expected);
+
+        let ctx = PrintCtx {
+            method: Some(&line.method),
+            uri: None,
+        };
+        assert_eq!(line.print_ctx(ctx).to_string(), expected);
     }
 }

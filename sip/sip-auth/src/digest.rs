@@ -1143,6 +1143,35 @@ mod test {
     }
 
     #[test]
+    fn digest_uri_is_the_request_uri_as_printed() {
+        let mut authenticator = test_authenticator();
+
+        reject(
+            &mut authenticator,
+            challenge(AlgorithmValue::MD5, vec![QopOption::Auth]),
+        )
+        .unwrap();
+
+        let uri = "sip:bob@example.org;transport=tcp?Subject=hello";
+        let response = authorize(&mut authenticator, Method::INVITE, uri, &[]);
+
+        let line = RequestLine {
+            method: Method::INVITE,
+            uri: uri.parse().unwrap(),
+        };
+        let ctx = PrintCtx {
+            method: Some(&line.method),
+            uri: None,
+        };
+
+        assert_eq!(response.uri, "sip:bob@example.org;transport=tcp");
+        assert_eq!(
+            line.print_ctx(ctx).to_string(),
+            format!("INVITE {} SIP/2.0", response.uri)
+        );
+    }
+
+    #[test]
     fn auth_int_is_used_when_it_is_the_only_qop() {
         let mut authenticator = test_authenticator();
 
