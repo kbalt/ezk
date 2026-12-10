@@ -476,7 +476,7 @@ impl Display for QopOption {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Algorithm {
-    AkaNamespace((AkaVersion, AlgorithmValue)),
+    AkaNamespace(AkaVersion, AlgorithmValue),
     AlgorithmValue(AlgorithmValue),
 }
 
@@ -489,10 +489,10 @@ impl From<BytesStr> for Algorithm {
                 && version.starts_with("AKAv")
                 && version.as_bytes()[4].is_ascii_digit()
             {
-                return Algorithm::AkaNamespace((
+                return Algorithm::AkaNamespace(
                     AkaVersion::from(BytesStr::from(version)),
                     AlgorithmValue::from(BytesStr::from(algorithm)),
-                ));
+                );
             }
         }
         // Otherwise, is only an algorithm-value
@@ -504,7 +504,7 @@ impl Display for Algorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Algorithm::AlgorithmValue(algorithm) => write!(f, "{algorithm}"),
-            Algorithm::AkaNamespace((version, algorithm)) => write!(f, "{version}-{algorithm}"),
+            Algorithm::AkaNamespace(version, algorithm) => write!(f, "{version}-{algorithm}"),
         }
     }
 }
@@ -757,7 +757,7 @@ mod test {
                 assert!(!stale);
                 assert_eq!(
                     algorithm,
-                    Algorithm::AkaNamespace((AkaVersion::AKAv1, AlgorithmValue::MD5))
+                    Algorithm::AkaNamespace(AkaVersion::AKAv1, AlgorithmValue::MD5)
                 );
                 assert_eq!(qop, vec![]);
                 assert!(!userhash);
@@ -793,7 +793,7 @@ mod test {
                 assert!(!stale);
                 assert_eq!(
                     algorithm,
-                    Algorithm::AkaNamespace((AkaVersion::AKAv2, AlgorithmValue::SHA256))
+                    Algorithm::AkaNamespace(AkaVersion::AKAv2, AlgorithmValue::SHA256)
                 );
                 assert_eq!(qop, vec![]);
                 assert!(!userhash);
@@ -829,10 +829,10 @@ mod test {
                 assert!(!stale);
                 assert_eq!(
                     algorithm,
-                    Algorithm::AkaNamespace((
+                    Algorithm::AkaNamespace(
                         AkaVersion::Other(BytesStr::from_static("AKAv3")),
                         AlgorithmValue::SHA512256Sess
-                    ))
+                    )
                 );
                 assert_eq!(qop, vec![]);
                 assert!(!userhash);
@@ -1385,8 +1385,6 @@ mod test {
 
         assert_eq!(rem, "");
     }
-
-
 
     #[test]
     fn test_username_encoding_alphanumeric() {

@@ -379,7 +379,11 @@ impl DigestAuthenticator {
         is_proxy: bool,
     ) -> Result<ResponseEntry, DigestError> {
         let algorithm_value = match digest_challenge.algorithm.clone() {
-            Algorithm::AkaNamespace((_, av)) => av,
+            Algorithm::AkaNamespace(version, av) => {
+                return Err(DigestError::UnsupportedAlgorithm(
+                    format!("{version} {av}").into(),
+                ));
+            }
             Algorithm::AlgorithmValue(av) => av,
         };
 
