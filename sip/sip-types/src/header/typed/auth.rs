@@ -486,7 +486,9 @@ impl From<BytesStr> for Algorithm {
         if let Some((version, algorithm)) = value.split_once('-') {
             // 5 characters, starting with case-insensitive "AKAv", followed by single-digit number
             if version.len() == 5
-                && version.starts_with("AKAv")
+                && version
+                    .get(0..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("AKAv"))
                 && version.as_bytes()[4].is_ascii_digit()
             {
                 return Algorithm::AkaNamespace(
