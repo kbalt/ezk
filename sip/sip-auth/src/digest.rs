@@ -447,10 +447,10 @@ impl DigestAuthenticator {
 
         let qop = if challenge.qop.is_empty() {
             None
-        } else if challenge.qop.contains(&QopOption::AuthInt) {
-            Some(QopOption::AuthInt)
         } else if challenge.qop.contains(&QopOption::Auth) {
             Some(QopOption::Auth)
+        } else if challenge.qop.contains(&QopOption::AuthInt) {
+            Some(QopOption::AuthInt)
         } else {
             return Err(DigestError::UnsupportedQop);
         };
@@ -1098,16 +1098,13 @@ mod test {
         assert_eq!(first.other, vec![]);
 
         let qop = first.qop_response.unwrap();
-        assert_eq!(qop.qop, QopOption::AuthInt);
+        assert_eq!(qop.qop, QopOption::Auth);
         assert_eq!(qop.nc, 1);
 
-        let ha2 = md5_hex(&format!("REGISTER:sip:example.org:{}", md5_hex("")));
+        let ha2 = md5_hex("REGISTER:sip:example.org");
         assert_eq!(
             first.response,
-            md5_hex(&format!(
-                "{ha1}:{NONCE}:00000001:{}:auth-int:{ha2}",
-                qop.cnonce
-            ))
+            md5_hex(&format!("{ha1}:{NONCE}:00000001:{}:auth:{ha2}", qop.cnonce))
         );
 
         let second = authorize(
@@ -1119,16 +1116,10 @@ mod test {
         assert_eq!(second.uri, "sip:bob@example.org");
         assert_eq!(second.qop_response.unwrap().nc, 2);
 
-        let ha2 = md5_hex(&format!(
-            "INVITE:sip:bob@example.org:{}",
-            md5_hex("v=0\r\n")
-        ));
+        let ha2 = md5_hex("INVITE:sip:bob@example.org");
         assert_eq!(
             second.response,
-            md5_hex(&format!(
-                "{ha1}:{NONCE}:00000002:{}:auth-int:{ha2}",
-                qop.cnonce
-            ))
+            md5_hex(&format!("{ha1}:{NONCE}:00000002:{}:auth:{ha2}", qop.cnonce))
         );
 
         let third = authorize(
@@ -1140,14 +1131,43 @@ mod test {
         assert_eq!(third.qop_response.unwrap().nc, 3);
         assert_ne!(third.response, second.response);
 
-        let ha2 = md5_hex(&format!(
-            "INVITE:sip:bob@example.org:{}",
-            md5_hex("v=0\r\ns=-\r\n")
-        ));
+        let ha2 = md5_hex("INVITE:sip:bob@example.org");
         assert_eq!(
             third.response,
+            md5_hex(&format!("{ha1}:{NONCE}:00000003:{}:auth:{ha2}", qop.cnonce))
+        );
+    }
+
+    #[test]
+    fn auth_int_is_used_when_it_is_the_only_qop() {
+        let mut authenticator = test_authenticator();
+
+        reject(
+            &mut authenticator,
+            challenge(AlgorithmValue::MD5, vec![QopOption::AuthInt]),
+        )
+        .unwrap();
+
+        let response = authorize(
+            &mut authenticator,
+            Method::INVITE,
+            "sip:bob@example.org",
+            b"v=0\r\n",
+        );
+
+        let qop = response.qop_response.unwrap();
+        assert_eq!(qop.qop, QopOption::AuthInt);
+        assert_eq!(qop.nc, 1);
+
+        let ha1 = md5_hex("user123:example.org:password123");
+        let ha2 = md5_hex(&format!(
+            "INVITE:sip:bob@example.org:{}",
+            md5_hex("v=0\r\n")
+        ));
+        assert_eq!(
+            response.response,
             md5_hex(&format!(
-                "{ha1}:{NONCE}:00000003:{}:auth-int:{ha2}",
+                "{ha1}:{NONCE}:00000001:{}:auth-int:{ha2}",
                 qop.cnonce
             ))
         );
