@@ -13,8 +13,6 @@ use nom::bytes::complete::{tag, take_while, take_while1};
 use nom::combinator::{map, map_res};
 use nom::multi::many0;
 use nom::sequence::preceded;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use std::borrow::Cow;
 use std::fmt;
 use std::fmt::{Display, Write};
 
@@ -276,42 +274,10 @@ pub enum Username {
     UsernameNonASCII(BytesStr),
 }
 
-const CHARSET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'!')
-    .remove(b'#')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'^')
-    .remove(b'_')
-    .remove(b'`')
-    .remove(b'|')
-    .remove(b'~');
-
 impl Username {
     /// Create a new [`Username`]
     pub fn new(username: BytesStr) -> Self {
         Username::Username(username)
-    }
-
-    /// Create a new [`Username`]
-    ///
-    /// Determines the variant and encodes non ascii usernames with utf8 percentage encoding.
-    ///
-    /// This is usually not SIP compliant and should be avoided.
-    pub fn new_encoded(username: BytesStr) -> Self {
-        let maybe_encoded = utf8_percent_encode(&username, CHARSET).into();
-
-        match maybe_encoded {
-            Cow::Borrowed(_) => Username::Username(username),
-            Cow::Owned(encoded) => {
-                let username_encoded = format!("UTF-8''{encoded}").into();
-
-                Username::UsernameNonASCII(username_encoded)
-            }
-        }
     }
 }
 
@@ -1420,14 +1386,7 @@ mod test {
         assert_eq!(rem, "");
     }
 
-    #[test]
-    fn test_username_encoding_spaces() {
-        let name_str = "Oh Long Johnson";
 
-        let username = Username::new_encoded(name_str.into()).to_string();
-
-        assert_eq!(username, "username*=UTF-8''Oh%20Long%20Johnson")
-    }
 
     #[test]
     fn test_username_encoding_alphanumeric() {
