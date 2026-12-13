@@ -15,36 +15,32 @@ impl<H: HeaderParse> DecodeValues for Vec<H> {
     where
         I: Iterator<Item = &'i BytesStr>,
     {
-        let mut items = Vec::new();
-        let mut skipped_row = None;
+        let mut items: Vec<H> = Vec::new();
 
         for value in values {
-            match parse_row(value) {
-                Ok(row) => items.extend(row),
-                Err(e) if H::SKIP_MALFORMED_ROWS => {
-                    skipped_row.get_or_insert(e);
-                }
-                Err(e) => return Err(e),
+            if H::ALLOW_MULTIPLE_VALUES_PER_ENTRY {
+                parse_row_comma_separated(value, &mut items)?;
+            } else {
+                items.push(parse_row_single::<H>(value)?);
             }
         }
 
-        match skipped_row {
-            Some(e) if items.is_empty() => Err(e),
-            _ => Ok(("", items)),
-        }
+        Ok(("", items))
     }
 }
 
 /// Parse one header row as a comma separated list
-fn parse_row<H: HeaderParse>(value: &BytesStr) -> Result<Vec<H>, nom::Err<VerboseError<&str>>> {
-    let mut items = Vec::new();
+fn parse_row_comma_separated<'a, H: HeaderParse>(
+    value: &'a BytesStr,
+    items: &mut Vec<H>,
+) -> Result<(), nom::Err<VerboseError<&'a str>>> {
     let mut i = value.as_str();
 
     loop {
         i = i.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
 
         if i.is_empty() {
-            return Ok(items);
+            return Ok(());
         }
 
         let (remaining, item) = H::parse(value.as_ref(), i)?;
@@ -60,6 +56,21 @@ fn parse_row<H: HeaderParse>(value: &BytesStr) -> Result<Vec<H>, nom::Err<Verbos
                 )],
             }));
         }
+    }
+}
+
+fn parse_row_single<H: HeaderParse>(value: &BytesStr) -> Result<H, nom::Err<VerboseError<&str>>> {
+    let (remaining, item) = H::parse(value.as_ref(), value.as_str())?;
+
+    if remaining.is_empty() {
+        Ok(item)
+    } else {
+        Err(nom::Err::Failure(VerboseError {
+            errors: vec![(
+                value.as_str(),
+                VerboseErrorKind::Context("trailing bytes after header value"),
+            )],
+        }))
     }
 }
 
@@ -89,7 +100,7 @@ impl<H: ExtendValues> ExtendValues for Vec<H> {
 mod test {
     use crate::Headers;
     use crate::header::name::Name;
-    use crate::header::typed::{Allow, AuthChallenge, Contact};
+    use crate::header::typed::{Allow, Contact};
 
     fn headers_with(name: Name, rows: &[&str]) -> Headers {
         let mut headers = Headers::new();
@@ -121,30 +132,5 @@ mod test {
 
         let headers = headers_with(Name::ALLOW, &[""]);
         assert!(headers.get::<Vec<Allow>>(Name::ALLOW).unwrap().is_empty());
-    }
-
-    #[test]
-    fn malformed_rows_of_independent_headers_are_skipped() {
-        let challenge = r#"Digest realm="example.org", nonce="abc""#;
-
-        let headers = headers_with(Name::WWW_AUTHENTICATE, &["garbage", challenge]);
-        let challenges = headers
-            .get::<Vec<AuthChallenge>>(Name::WWW_AUTHENTICATE)
-            .unwrap();
-        assert!(matches!(challenges.as_slice(), [AuthChallenge::Digest(_)]));
-
-        let headers = headers_with(Name::WWW_AUTHENTICATE, &["garbage"]);
-        assert!(
-            headers
-                .get::<Vec<AuthChallenge>>(Name::WWW_AUTHENTICATE)
-                .is_err()
-        );
-
-        let headers = headers_with(Name::WWW_AUTHENTICATE, &["garbage", r#"Digest realm="r""#]);
-        assert!(
-            headers
-                .get::<Vec<AuthChallenge>>(Name::WWW_AUTHENTICATE)
-                .is_err()
-        );
     }
 }

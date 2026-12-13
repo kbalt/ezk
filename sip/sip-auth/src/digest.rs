@@ -3,8 +3,8 @@ use bytesstr::BytesStr;
 use sha2::Digest;
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{
-    Algorithm, AlgorithmValue, AuthChallenge, DigestChallenge, DigestResponse, QopOption,
-    QopResponse, Username,
+    DigestAlgorithm, DigestAlgorithmValue, DigestAuthorization, DigestQopOption, DigestQopResponse,
+    DigestUsername, DigestWWWAuthenticate, WWWAuthenticate,
 };
 use sip_types::print::{AppendCtx, PrintCtx, UriContext};
 use sip_types::{Headers, Name};
@@ -116,7 +116,7 @@ pub struct DigestAuthenticator {
 struct ChallengedRealm {
     is_proxy: bool,
     realm: BytesStr,
-    challenges: Vec<DigestChallenge>,
+    challenges: Vec<DigestWWWAuthenticate>,
 }
 
 /// Solved challenge of a realm, used to authorize every following request
@@ -125,12 +125,12 @@ struct ResponseEntry {
     is_proxy: bool,
     hash: HashFn,
     ha1: String,
-    username: Username,
+    username: DigestUsername,
     nonce: BytesStr,
-    algorithm: Algorithm,
+    algorithm: DigestAlgorithm,
     opaque: Option<BytesStr>,
     /// `nc` counts how often the nonce has been used
-    qop_response: Option<QopResponse>,
+    qop_response: Option<DigestQopResponse>,
     userhash: bool,
 }
 
@@ -157,7 +157,7 @@ impl ClientAuthenticator for DigestAuthenticator {
             let response = if let Some(qop_response) = &mut entry.qop_response {
                 qop_response.nc += 1;
 
-                let ha2 = if qop_response.qop == QopOption::AuthInt {
+                let ha2 = if qop_response.qop == DigestQopOption::AuthInt {
                     hash(
                         format!("{}:{}:{}", request.line.method, uri, hash(request.body))
                             .as_bytes(),
@@ -184,7 +184,7 @@ impl ClientAuthenticator for DigestAuthenticator {
                 hash(format!("{}:{}:{}", entry.ha1, entry.nonce, ha2).as_bytes())
             };
 
-            let header = DigestResponse {
+            let header = DigestAuthorization {
                 username: entry.username.clone(),
                 realm: entry.realm.clone(),
                 nonce: entry.nonce.clone(),
@@ -263,13 +263,13 @@ impl DigestAuthenticator {
         };
 
         let challenges = headers
-            .try_get::<Vec<AuthChallenge>>(challenge_name)
+            .try_get::<Vec<WWWAuthenticate>>(challenge_name)
             .map(|val| val.map_err(DigestError::Header))
             .transpose()?
             .unwrap_or_default();
 
         for challenge in challenges {
-            let AuthChallenge::Digest(challenge) = challenge else {
+            let WWWAuthenticate::Digest(challenge) = challenge else {
                 continue;
             };
 
@@ -293,7 +293,7 @@ impl DigestAuthenticator {
     fn handle_challenged_realm(
         &mut self,
         is_proxy: bool,
-        challenges: Vec<DigestChallenge>,
+        challenges: Vec<DigestWWWAuthenticate>,
     ) -> Result<(), DigestError> {
         let mut unsupported = None;
 
@@ -314,7 +314,7 @@ impl DigestAuthenticator {
     fn handle_challenge(
         &mut self,
         is_proxy: bool,
-        challenge: DigestChallenge,
+        challenge: DigestWWWAuthenticate,
     ) -> Result<(), DigestError> {
         let previous = self.responses.iter().position(|response| {
             response.is_proxy == is_proxy && response.realm == challenge.realm
@@ -343,20 +343,20 @@ impl DigestAuthenticator {
 
     fn handle_digest_challenge(
         &self,
-        digest_challenge: DigestChallenge,
+        digest_challenge: DigestWWWAuthenticate,
         is_proxy: bool,
     ) -> Result<ResponseEntry, DigestError> {
         let algorithm_value = match digest_challenge.algorithm.clone() {
-            Algorithm::AkaNamespace(version, av) => {
+            DigestAlgorithm::AkaNamespace(version, av) => {
                 return Err(DigestError::UnsupportedAlgorithm(
                     format!("{version} {av}").into(),
                 ));
             }
-            Algorithm::AlgorithmValue(av) => av,
+            DigestAlgorithm::AlgorithmValue(av) => av,
         };
 
         let (hash, is_session): (HashFn, bool) = match algorithm_value {
-            AlgorithmValue::MD5 => {
+            DigestAlgorithmValue::MD5 => {
                 if self.reject_md5 {
                     return Err(DigestError::UnsupportedAlgorithm(BytesStr::from_static(
                         "MD5",
@@ -365,7 +365,7 @@ impl DigestAuthenticator {
                     (hash_md5, false)
                 }
             }
-            AlgorithmValue::MD5Sess => {
+            DigestAlgorithmValue::MD5Sess => {
                 if self.reject_md5 {
                     return Err(DigestError::UnsupportedAlgorithm(BytesStr::from_static(
                         "MD5-sess",
@@ -374,11 +374,13 @@ impl DigestAuthenticator {
                     (hash_md5, true)
                 }
             }
-            AlgorithmValue::SHA256 => (hash_sha256, false),
-            AlgorithmValue::SHA256Sess => (hash_sha256, true),
-            AlgorithmValue::SHA512256 => (hash_sha512_trunc256, false),
-            AlgorithmValue::SHA512256Sess => (hash_sha512_trunc256, true),
-            AlgorithmValue::Other(other) => return Err(DigestError::UnsupportedAlgorithm(other)),
+            DigestAlgorithmValue::SHA256 => (hash_sha256, false),
+            DigestAlgorithmValue::SHA256Sess => (hash_sha256, true),
+            DigestAlgorithmValue::SHA512256 => (hash_sha512_trunc256, false),
+            DigestAlgorithmValue::SHA512256Sess => (hash_sha512_trunc256, true),
+            DigestAlgorithmValue::Other(other) => {
+                return Err(DigestError::UnsupportedAlgorithm(other));
+            }
         };
 
         self.digest_respond(digest_challenge, is_proxy, is_session, hash)
@@ -386,7 +388,7 @@ impl DigestAuthenticator {
 
     fn digest_respond(
         &self,
-        mut challenge: DigestChallenge,
+        mut challenge: DigestWWWAuthenticate,
         is_proxy: bool,
         is_session: bool,
         hash: HashFn,
@@ -414,20 +416,20 @@ impl DigestAuthenticator {
         // enforce qop when enabled (See RFC8760 Section 2.6)
         // session algorithms always need it, the cnonce in HA1 is only sent along with a qop
         if challenge.qop.is_empty() && (self.enforce_qop || is_session) {
-            challenge.qop.push(QopOption::Auth)
+            challenge.qop.push(DigestQopOption::Auth)
         }
 
         let qop = if challenge.qop.is_empty() {
             None
-        } else if challenge.qop.contains(&QopOption::Auth) {
-            Some(QopOption::Auth)
-        } else if challenge.qop.contains(&QopOption::AuthInt) {
-            Some(QopOption::AuthInt)
+        } else if challenge.qop.contains(&DigestQopOption::Auth) {
+            Some(DigestQopOption::Auth)
+        } else if challenge.qop.contains(&DigestQopOption::AuthInt) {
+            Some(DigestQopOption::AuthInt)
         } else {
             return Err(DigestError::UnsupportedQop);
         };
 
-        let qop_response = qop.map(|qop| QopResponse { qop, cnonce, nc: 0 });
+        let qop_response = qop.map(|qop| DigestQopResponse { qop, cnonce, nc: 0 });
 
         let username = if challenge.userhash {
             // Hash the username when the challenge sets `userhash` (RFC7616 Section 3.4.4)
@@ -436,9 +438,9 @@ impl DigestAuthenticator {
                     .as_str()
                     .into();
 
-            Username::Username(username_hash)
+            DigestUsername::Username(username_hash)
         } else {
-            Username::new(digest_user.user.as_str().into())
+            DigestUsername::new(digest_user.user.as_str().into())
         };
 
         Ok(ResponseEntry {
@@ -484,7 +486,7 @@ mod test {
     use super::*;
     use sip_types::{
         Headers, Method, Name, StatusCode,
-        header::typed::AuthResponse,
+        header::typed::Authorization,
         msg::{RequestLine, StatusLine},
         uri::SipUri,
     };
@@ -499,14 +501,17 @@ mod test {
         DigestAuthenticator::new(credentials)
     }
 
-    fn challenge(algorithm: AlgorithmValue, qop: Vec<QopOption>) -> DigestChallenge {
-        DigestChallenge {
+    fn challenge(
+        algorithm: DigestAlgorithmValue,
+        qop: Vec<DigestQopOption>,
+    ) -> DigestWWWAuthenticate {
+        DigestWWWAuthenticate {
             realm: "example.org".into(),
             domain: None,
             nonce: NONCE.into(),
             opaque: None,
             stale: false,
-            algorithm: Algorithm::AlgorithmValue(algorithm),
+            algorithm: DigestAlgorithm::AlgorithmValue(algorithm),
             qop,
             userhash: false,
             other: vec![],
@@ -515,10 +520,10 @@ mod test {
 
     fn reject(
         authenticator: &mut DigestAuthenticator,
-        challenge: DigestChallenge,
+        challenge: DigestWWWAuthenticate,
     ) -> Result<(), DigestError> {
         let mut headers = Headers::new();
-        headers.insert_type(Name::WWW_AUTHENTICATE, &AuthChallenge::Digest(challenge));
+        headers.insert_type(Name::WWW_AUTHENTICATE, &WWWAuthenticate::Digest(challenge));
 
         reject_with_headers(authenticator, &headers)
     }
@@ -576,15 +581,15 @@ mod test {
         method: Method,
         uri: &str,
         body: &[u8],
-    ) -> DigestResponse {
+    ) -> DigestAuthorization {
         let headers = authorize_headers(authenticator, method, uri, body);
 
         digest_response(&headers, Name::AUTHORIZATION)
     }
 
-    fn digest_response(headers: &Headers, name: Name) -> DigestResponse {
-        match headers.get::<AuthResponse>(name).unwrap() {
-            AuthResponse::Digest(response) => response,
+    fn digest_response(headers: &Headers, name: Name) -> DigestAuthorization {
+        match headers.get::<Authorization>(name).unwrap() {
+            Authorization::Digest(response) => response,
             _ => panic!("expected digest"),
         }
     }
@@ -605,9 +610,13 @@ mod test {
     fn digest_challenge() {
         let mut authenticator = test_authenticator();
 
-        reject(&mut authenticator, challenge(AlgorithmValue::MD5, vec![])).unwrap();
+        reject(
+            &mut authenticator,
+            challenge(DigestAlgorithmValue::MD5, vec![]),
+        )
+        .unwrap();
 
-        let DigestResponse {
+        let DigestAuthorization {
             username,
             realm,
             nonce,
@@ -620,12 +629,15 @@ mod test {
             other,
         } = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
 
-        assert_eq!(username, Username::Username("user123".into()));
+        assert_eq!(username, DigestUsername::Username("user123".into()));
         assert_eq!(realm, "example.org");
         assert_eq!(nonce, NONCE);
         assert_eq!(uri, "sip:example.org");
         assert_eq!(response, "bc185e4893f17f12dc53153d2a62e6a6");
-        assert_eq!(algorithm, Algorithm::AlgorithmValue(AlgorithmValue::MD5));
+        assert_eq!(
+            algorithm,
+            DigestAlgorithm::AlgorithmValue(DigestAlgorithmValue::MD5)
+        );
         assert_eq!(opaque, None);
         assert_eq!(qop_response, None);
         assert!(!userhash);
@@ -636,7 +648,11 @@ mod test {
     fn reuse_across_requests_no_qop() {
         let mut authenticator = test_authenticator();
 
-        reject(&mut authenticator, challenge(AlgorithmValue::MD5, vec![])).unwrap();
+        reject(
+            &mut authenticator,
+            challenge(DigestAlgorithmValue::MD5, vec![]),
+        )
+        .unwrap();
 
         let first = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         assert_eq!(first.response, "bc185e4893f17f12dc53153d2a62e6a6");
@@ -661,7 +677,7 @@ mod test {
 
         reject(
             &mut authenticator,
-            challenge(AlgorithmValue::MD5, vec![QopOption::Auth]),
+            challenge(DigestAlgorithmValue::MD5, vec![DigestQopOption::Auth]),
         )
         .unwrap();
 
@@ -669,7 +685,7 @@ mod test {
 
         let first = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         let qop = first.qop_response.unwrap();
-        assert_eq!(qop.qop, QopOption::Auth);
+        assert_eq!(qop.qop, DigestQopOption::Auth);
         assert_eq!(qop.nc, 1);
 
         let ha2 = md5_hex("REGISTER:sip:example.org");
@@ -687,7 +703,7 @@ mod test {
         assert_eq!(second.uri, "sip:bob@example.org");
 
         let second_qop = second.qop_response.unwrap();
-        assert_eq!(second_qop.qop, QopOption::Auth);
+        assert_eq!(second_qop.qop, DigestQopOption::Auth);
         assert_eq!(second_qop.nc, 2);
         assert_eq!(second_qop.cnonce, qop.cnonce);
 
@@ -707,7 +723,7 @@ mod test {
         let mut headers = Headers::new();
         headers.insert_type(
             Name::PROXY_AUTHENTICATE,
-            &AuthChallenge::Digest(stale_challenge("p1", false)),
+            &WWWAuthenticate::Digest(stale_challenge("p1", false)),
         );
         reject_with_headers(&mut authenticator, &headers).unwrap();
 
@@ -768,11 +784,11 @@ mod test {
         let mut headers = Headers::new();
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(stale_challenge("u1", false)),
+            &WWWAuthenticate::Digest(stale_challenge("u1", false)),
         );
         headers.insert_type(
             Name::PROXY_AUTHENTICATE,
-            &AuthChallenge::Digest(stale_challenge("p1", false)),
+            &WWWAuthenticate::Digest(stale_challenge("p1", false)),
         );
         reject_with_headers(&mut authenticator, &headers).unwrap();
 
@@ -789,16 +805,19 @@ mod test {
     fn unanswerable_realm_is_reported_once() {
         let mut authenticator = test_authenticator();
 
-        let challenge = DigestChallenge {
+        let challenge = DigestWWWAuthenticate {
             realm: "other.org".into(),
             ..stale_challenge("n1", false)
         };
         let mut headers = Headers::new();
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(challenge.clone()),
+            &WWWAuthenticate::Digest(challenge.clone()),
         );
-        headers.insert_type(Name::PROXY_AUTHENTICATE, &AuthChallenge::Digest(challenge));
+        headers.insert_type(
+            Name::PROXY_AUTHENTICATE,
+            &WWWAuthenticate::Digest(challenge),
+        );
 
         let (realm, cause) = failed_realm(reject_with_headers(&mut authenticator, &headers));
         assert_eq!(realm, "other.org");
@@ -814,7 +833,7 @@ mod test {
 
         let result = reject(
             &mut authenticator,
-            challenge(AlgorithmValue::Other("SHA-3".into()), vec![]),
+            challenge(DigestAlgorithmValue::Other("SHA-3".into()), vec![]),
         );
 
         let (realm, cause) = failed_realm(result);
@@ -832,14 +851,14 @@ mod test {
         let mut headers = Headers::new();
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(DigestChallenge {
+            &WWWAuthenticate::Digest(DigestWWWAuthenticate {
                 nonce: "x1".into(),
-                ..challenge(AlgorithmValue::Other("SHA-3".into()), vec![])
+                ..challenge(DigestAlgorithmValue::Other("SHA-3".into()), vec![])
             }),
         );
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(stale_challenge("m1", false)),
+            &WWWAuthenticate::Digest(stale_challenge("m1", false)),
         );
 
         reject_with_headers(&mut authenticator, &headers).unwrap();
@@ -854,14 +873,14 @@ mod test {
         let mut headers = Headers::new();
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(DigestChallenge {
+            &WWWAuthenticate::Digest(DigestWWWAuthenticate {
                 nonce: "s1".into(),
-                ..challenge(AlgorithmValue::SHA256, vec![QopOption::Auth])
+                ..challenge(DigestAlgorithmValue::SHA256, vec![DigestQopOption::Auth])
             }),
         );
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(stale_challenge("m1", false)),
+            &WWWAuthenticate::Digest(stale_challenge("m1", false)),
         );
 
         reject_with_headers(&mut authenticator, &headers).unwrap();
@@ -883,14 +902,17 @@ mod test {
         let mut headers = Headers::new();
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(DigestChallenge {
+            &WWWAuthenticate::Digest(DigestWWWAuthenticate {
                 realm: "other.org".into(),
                 ..stale_challenge("o1", false)
             }),
         );
         headers.insert_type(
             Name::WWW_AUTHENTICATE,
-            &AuthChallenge::Digest(challenge(AlgorithmValue::Other("SHA-3".into()), vec![])),
+            &WWWAuthenticate::Digest(challenge(
+                DigestAlgorithmValue::Other("SHA-3".into()),
+                vec![],
+            )),
         );
 
         let result = reject_with_headers(&mut authenticator, &headers);
@@ -912,11 +934,11 @@ mod test {
         );
     }
 
-    fn stale_challenge(nonce: &str, stale: bool) -> DigestChallenge {
-        DigestChallenge {
+    fn stale_challenge(nonce: &str, stale: bool) -> DigestWWWAuthenticate {
+        DigestWWWAuthenticate {
             nonce: nonce.into(),
             stale,
-            ..challenge(AlgorithmValue::MD5, vec![QopOption::Auth])
+            ..challenge(DigestAlgorithmValue::MD5, vec![DigestQopOption::Auth])
         }
     }
 
@@ -988,8 +1010,8 @@ mod test {
         reject(
             &mut authenticator,
             challenge(
-                AlgorithmValue::MD5,
-                vec![QopOption::Auth, QopOption::AuthInt],
+                DigestAlgorithmValue::MD5,
+                vec![DigestQopOption::Auth, DigestQopOption::AuthInt],
             ),
         )
         .unwrap();
@@ -997,20 +1019,20 @@ mod test {
         let ha1 = md5_hex("user123:example.org:password123");
 
         let first = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-        assert_eq!(first.username, Username::Username("user123".into()));
+        assert_eq!(first.username, DigestUsername::Username("user123".into()));
         assert_eq!(first.realm, "example.org");
         assert_eq!(first.nonce, NONCE);
         assert_eq!(first.uri, "sip:example.org");
         assert_eq!(
             first.algorithm,
-            Algorithm::AlgorithmValue(AlgorithmValue::MD5)
+            DigestAlgorithm::AlgorithmValue(DigestAlgorithmValue::MD5)
         );
         assert_eq!(first.opaque, None);
         assert!(!first.userhash);
         assert_eq!(first.other, vec![]);
 
         let qop = first.qop_response.unwrap();
-        assert_eq!(qop.qop, QopOption::Auth);
+        assert_eq!(qop.qop, DigestQopOption::Auth);
         assert_eq!(qop.nc, 1);
 
         let ha2 = md5_hex("REGISTER:sip:example.org");
@@ -1056,7 +1078,7 @@ mod test {
 
         reject(
             &mut authenticator,
-            challenge(AlgorithmValue::MD5, vec![QopOption::Auth]),
+            challenge(DigestAlgorithmValue::MD5, vec![DigestQopOption::Auth]),
         )
         .unwrap();
 
@@ -1085,7 +1107,7 @@ mod test {
 
         reject(
             &mut authenticator,
-            challenge(AlgorithmValue::MD5, vec![QopOption::AuthInt]),
+            challenge(DigestAlgorithmValue::MD5, vec![DigestQopOption::AuthInt]),
         )
         .unwrap();
 
@@ -1097,7 +1119,7 @@ mod test {
         );
 
         let qop = response.qop_response.unwrap();
-        assert_eq!(qop.qop, QopOption::AuthInt);
+        assert_eq!(qop.qop, DigestQopOption::AuthInt);
         assert_eq!(qop.nc, 1);
 
         let ha1 = md5_hex("user123:example.org:password123");
@@ -1120,18 +1142,21 @@ mod test {
 
         reject(
             &mut authenticator,
-            challenge(AlgorithmValue::SHA256Sess, vec![QopOption::Auth]),
+            challenge(
+                DigestAlgorithmValue::SHA256Sess,
+                vec![DigestQopOption::Auth],
+            ),
         )
         .unwrap();
 
         let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         assert_eq!(
             response.algorithm,
-            Algorithm::AlgorithmValue(AlgorithmValue::SHA256Sess)
+            DigestAlgorithm::AlgorithmValue(DigestAlgorithmValue::SHA256Sess)
         );
 
         let qop = response.qop_response.unwrap();
-        assert_eq!(qop.qop, QopOption::Auth);
+        assert_eq!(qop.qop, DigestQopOption::Auth);
         assert_eq!(qop.nc, 1);
 
         let ha1 = sha256_hex(&format!(
@@ -1152,7 +1177,7 @@ mod test {
 
         reject(
             &mut authenticator,
-            challenge(AlgorithmValue::MD5Sess, vec![]),
+            challenge(DigestAlgorithmValue::MD5Sess, vec![]),
         )
         .unwrap();
 
@@ -1161,7 +1186,7 @@ mod test {
         let qop = response
             .qop_response
             .expect("session algorithms must send the cnonce");
-        assert_eq!(qop.qop, QopOption::Auth);
+        assert_eq!(qop.qop, DigestQopOption::Auth);
         assert_eq!(qop.nc, 1);
 
         let ha1 = md5_hex(&format!(
@@ -1182,7 +1207,7 @@ mod test {
         authenticator.reject_md5 = true;
 
         let result = authenticator
-            .handle_digest_challenge(challenge(AlgorithmValue::MD5Sess, vec![]), false);
+            .handle_digest_challenge(challenge(DigestAlgorithmValue::MD5Sess, vec![]), false);
 
         match result {
             Err(DigestError::UnsupportedAlgorithm(algorithm)) => assert_eq!(algorithm, "MD5-sess"),
