@@ -60,6 +60,20 @@ enum OfferedTransportKind {
     DtlsSrtp,
 }
 
+/// Parameters of an [`OfferedTransport`] negotiated from an SDP answer
+pub(crate) struct NegotiatedAnswer {
+    connectivity: AnsweredConnectivity,
+    kind: RtpTransportKind,
+}
+
+enum AnsweredConnectivity {
+    Ice(IceCredentials),
+    Static {
+        remote_rtp_address: SocketAddr,
+        remote_rtcp_address: SocketAddr,
+    },
+}
+
 impl OfferedTransport {
     pub(crate) fn new(
         changes: &mut VecDeque<TransportChange>,
@@ -143,21 +157,13 @@ impl OfferedTransport {
         }
     }
 
-    pub(crate) fn build_from_answer(
-        self,
+    /// Negotiate the transport parameters from the SDP answer
+    pub(crate) fn negotiate_answer(
+        &self,
         dtls_context: &DtlsContext,
-        changes: &mut VecDeque<TransportChange>,
         remote_session_desc: &SessionDescription,
         remote_media_desc: &MediaDescription,
-    ) -> Result<(RtpTransport, Vec<(Instant, RtpOrRtcp)>), TransportCreateError> {
-        let mut ports = *self.require_ports();
-
-        // Remove RTCP socket if the answer has rtcp-mux set
-        if remote_media_desc.rtcp_mux && ports.rtcp.is_some() {
-            changes.push_back(TransportChange::RemoveRtcpSocket(self.public_id));
-            ports.rtcp = None;
-        }
-
+    ) -> Result<NegotiatedAnswer, TransportCreateError> {
         let ice_ufrag = remote_session_desc
             .ice_ufrag
             .as_ref()
@@ -168,33 +174,28 @@ impl OfferedTransport {
             .as_ref()
             .or(remote_media_desc.ice_pwd.as_ref());
 
-        let connectivity = if let Some((mut ice_agent, (ufrag, pwd))) =
-            self.ice_agent.zip(ice_ufrag.zip(ice_pwd))
-        {
-            ice_agent.set_remote_data(
-                IceCredentials {
+        let connectivity = match ice_ufrag.zip(ice_pwd) {
+            Some((ufrag, pwd)) if self.ice_agent.is_some() => {
+                AnsweredConnectivity::Ice(IceCredentials {
                     ufrag: ufrag.ufrag.to_string(),
                     pwd: pwd.pwd.to_string(),
-                },
-                &remote_media_desc.ice_candidates,
-                remote_media_desc.rtcp_mux,
-            );
+                })
+            }
+            _ => {
+                let (remote_rtp_address, remote_rtcp_address) =
+                    resolve_rtp_and_rtcp_address(remote_session_desc, remote_media_desc)?;
 
-            Connectivity::Ice(ice_agent)
-        } else {
-            let (remote_rtp_address, remote_rtcp_address) =
-                resolve_rtp_and_rtcp_address(remote_session_desc, remote_media_desc)?;
-
-            Connectivity::Static {
-                remote_rtp_address,
-                remote_rtcp_address,
+                AnsweredConnectivity::Static {
+                    remote_rtp_address,
+                    remote_rtcp_address,
+                }
             }
         };
 
         let cryptex =
             self.offered_cryptex && peer_supports_cryptex(remote_session_desc, remote_media_desc);
 
-        let kind = match self.kind {
+        let kind = match &self.kind {
             OfferedTransportKind::Unencrypted => RtpTransportKind::Unencrypted,
             OfferedTransportKind::SdesSrtp(sdes_srtp_offer) => {
                 let transport = sdes_srtp_offer
@@ -231,11 +232,53 @@ impl OfferedTransport {
             }
         };
 
+        Ok(NegotiatedAnswer { connectivity, kind })
+    }
+
+    /// Build the transport from the parameters [`negotiate_answer`](Self::negotiate_answer) returned for the same answer
+    pub(crate) fn build_from_answer(
+        self,
+        negotiated: NegotiatedAnswer,
+        changes: &mut VecDeque<TransportChange>,
+        remote_session_desc: &SessionDescription,
+        remote_media_desc: &MediaDescription,
+    ) -> (RtpTransport, Vec<(Instant, RtpOrRtcp)>) {
+        let mut ports = *self.require_ports();
+
+        // Remove RTCP socket if the answer has rtcp-mux set
+        if remote_media_desc.rtcp_mux && ports.rtcp.is_some() {
+            changes.push_back(TransportChange::RemoveRtcpSocket(self.public_id));
+            ports.rtcp = None;
+        }
+
+        let connectivity = match negotiated.connectivity {
+            AnsweredConnectivity::Ice(remote_credentials) => {
+                let mut ice_agent = self
+                    .ice_agent
+                    .expect("ICE is only negotiated with an ICE agent");
+
+                ice_agent.set_remote_data(
+                    remote_credentials,
+                    &remote_media_desc.ice_candidates,
+                    remote_media_desc.rtcp_mux,
+                );
+
+                Connectivity::Ice(ice_agent)
+            }
+            AnsweredConnectivity::Static {
+                remote_rtp_address,
+                remote_rtcp_address,
+            } => Connectivity::Static {
+                remote_rtp_address,
+                remote_rtcp_address,
+            },
+        };
+
         let mut transport = RtpTransport::new(
             connectivity,
             remote_media_desc.rtcp_mux,
             RtpExtensionIds::from_sdp(remote_session_desc, remote_media_desc),
-            kind,
+            negotiated.kind,
         );
         transport.set_ports(ports);
 
@@ -248,7 +291,7 @@ impl OfferedTransport {
             }
         }
 
-        Ok((transport, received_rtp_or_rtcp))
+        (transport, received_rtp_or_rtcp)
     }
 
     pub(crate) fn timeout(&self, now: Instant) -> Option<Duration> {
@@ -294,23 +337,14 @@ fn peer_supports_cryptex(session_desc: &SessionDescription, media_desc: &MediaDe
     session_desc.cryptex || media_desc.cryptex
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_from_offer(
     dtls_context: &DtlsContext,
     ice_credentials: &IceCredentials,
     stun_servers: &[SocketAddr],
-    changes: &mut VecDeque<TransportChange>,
-    id: TransportId,
     allow_cryptex: bool,
     session_desc: &SessionDescription,
     media_desc: &MediaDescription,
 ) -> Result<RtpTransport, TransportCreateError> {
-    if media_desc.rtcp_mux {
-        changes.push_back(TransportChange::CreateSocket(id));
-    } else {
-        changes.push_back(TransportChange::CreateSocketPair(id));
-    }
-
     let ice_ufrag = session_desc
         .ice_ufrag
         .as_ref()

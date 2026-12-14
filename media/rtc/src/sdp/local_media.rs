@@ -22,7 +22,7 @@ pub(super) struct ChosenCodec {
 }
 
 impl LocalMedia {
-    pub(super) fn maybe_use_for_offer(&mut self, desc: &MediaDescription) -> Option<ChosenCodec> {
+    pub(super) fn maybe_use_for_offer(&self, desc: &MediaDescription) -> Option<ChosenCodec> {
         if self.codecs.media_type != desc.media.media_type {
             return None;
         }
@@ -30,10 +30,7 @@ impl LocalMedia {
         self.choose_codec(desc, true)
     }
 
-    pub(super) fn choose_codec_from_answer(
-        &mut self,
-        desc: &MediaDescription,
-    ) -> Option<ChosenCodec> {
+    pub(super) fn choose_codec_from_answer(&self, desc: &MediaDescription) -> Option<ChosenCodec> {
         if self.codecs.media_type != desc.media.media_type {
             return None;
         }

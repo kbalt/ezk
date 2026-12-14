@@ -103,16 +103,16 @@ impl SdesSrtpOffer {
     }
 
     pub(super) fn receive_answer(
-        self,
+        &self,
         remote_crypto: &[SrtpCrypto],
         cryptex: bool,
     ) -> Result<RtpSdesSrtpTransport, SdesSrtpNegotiationError> {
-        for (index, (suite, send_key)) in self.keys.into_iter().enumerate() {
+        for (index, (suite, send_key)) in self.keys.iter().enumerate() {
             let tag = index as u32 + 1;
 
             let Some(crypto) = remote_crypto
                 .iter()
-                .find(|c| c.tag == tag && c.suite == suite)
+                .find(|c| c.tag == tag && c.suite == *suite)
             else {
                 continue;
             };
@@ -123,17 +123,17 @@ impl SdesSrtpOffer {
                 tag,
                 suite: suite.clone(),
                 keys: vec![SrtpKeyingMaterial {
-                    key_and_salt: BASE64_STANDARD.encode(&send_key).into(),
+                    key_and_salt: BASE64_STANDARD.encode(send_key).into(),
                     lifetime: None,
                     mki: None,
                 }],
                 params: vec![],
             };
 
-            let profile = srtp_suite_to_profile(&suite).expect("suite is one we offered");
+            let profile = srtp_suite_to_profile(suite).expect("suite is one we offered");
 
             let inbound = SrtpUnprotector::new(SrtpKeys::from_concatenated(profile, &recv_key)?);
-            let outbound = SrtpProtector::new(SrtpKeys::from_concatenated(profile, &send_key)?)
+            let outbound = SrtpProtector::new(SrtpKeys::from_concatenated(profile, send_key)?)
                 .cryptex(cryptex);
 
             return Ok(RtpSdesSrtpTransport::new(

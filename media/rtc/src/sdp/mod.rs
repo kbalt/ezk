@@ -16,7 +16,11 @@ use crate::{
         RtpSessionReceiveRtcpEvent, RxStream, SendRtpPacket,
     },
     rtp_transport::{RtpOrRtcp, TransportConnectionState},
-    sdp::{event::MediaRemoved, local_media::LocalMedia, media::MediaSsrcs},
+    sdp::{
+        event::MediaRemoved,
+        local_media::{ChosenCodec, LocalMedia},
+        media::MediaSsrcs,
+    },
     ssl::DtlsContext,
 };
 use bytes::Bytes;
@@ -31,11 +35,11 @@ use sdp_types::{
 use slotmap::{SlotMap, new_key_type};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    mem::{replace, take},
+    mem::take,
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
-use transport::OfferedTransport;
+use transport::{NegotiatedAnswer, OfferedTransport};
 
 mod codecs;
 mod config;
@@ -155,6 +159,91 @@ enum SdpResponseEntry {
         mline: sdp_types::Media,
         mid: Option<BytesStr>,
     },
+}
+
+/// Changes to the session that accept a remote offer
+struct OfferPlan {
+    entries: Vec<OfferPlanEntry>,
+    new_transports: Vec<NewTransport>,
+}
+
+/// Change an m-line of a remote offer makes to the session
+enum OfferPlanEntry {
+    /// The m-line matches the active media at `position` in [`SdpSession::media`]
+    Matched {
+        position: usize,
+        direction: DirectionBools,
+    },
+    Add {
+        mline: usize,
+        local_media_id: LocalMediaId,
+        chosen_codec: ChosenCodec,
+        transport: PlannedTransport,
+    },
+    Rejected {
+        mline: usize,
+    },
+}
+
+impl OfferPlan {
+    /// Returns if an entry matches the active media at `position`
+    fn matches_active_media(&self, position: usize) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry, OfferPlanEntry::Matched { position: matched, .. } if *matched == position)
+        })
+    }
+}
+
+/// Transport created for a remote offer
+struct NewTransport {
+    transport: RtpTransport,
+    rtp_session: RtpSession,
+    initial_remote_ice_candidates: Vec<IceCandidate>,
+}
+
+/// Changes to the session that accept a remote answer
+struct AnswerPlan {
+    entries: Vec<AnswerPlanEntry>,
+    answered_transports: Vec<AnsweredTransport>,
+}
+
+/// Change an m-line of a remote answer makes to the session
+enum AnswerPlanEntry {
+    Matched {
+        media_id: MediaId,
+        direction: DirectionBools,
+    },
+    /// The m-line accepts the offered media at `offered_index` in [`SdpSession::offered_changes`]
+    Add {
+        mline: usize,
+        offered_index: usize,
+        chosen_codec: ChosenCodec,
+        transport: PlannedTransport,
+    },
+}
+
+impl AnswerPlan {
+    /// Returns if an entry accepts the offered media at `offered_index`
+    fn accepts_offered_media(&self, offered_index: usize) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry, AnswerPlanEntry::Add { offered_index: added, .. } if *added == offered_index)
+        })
+    }
+}
+
+/// Offered transport accepted by the m-line `mline` of a remote answer
+struct AnsweredTransport {
+    offered_id: OfferedTransportId,
+    mline: usize,
+    negotiated: NegotiatedAnswer,
+}
+
+/// Transport of a media added by a plan
+#[derive(Clone, Copy)]
+enum PlannedTransport {
+    Established(EstablishedTransportId),
+    /// Index into the transports the plan creates
+    New(usize),
 }
 
 impl SdpSession {
@@ -508,123 +597,205 @@ impl SdpSession {
         &mut self,
         offer: SessionDescription,
     ) -> Result<SdpAnswerState, SdpError> {
-        let mut new_state = vec![];
-        let mut response = vec![];
+        let plan = self.plan_offer(&offer)?;
+
+        Ok(self.apply_offer_plan(&offer, plan))
+    }
+
+    fn plan_offer(&self, offer: &SessionDescription) -> Result<OfferPlan, SdpError> {
+        let mut plan = OfferPlan {
+            entries: vec![],
+            new_transports: vec![],
+        };
 
         for (mline, remote_media_desc) in offer.media_descriptions.iter().enumerate() {
             let requested_direction: DirectionBools = remote_media_desc.direction.flipped().into();
 
-            // First thing: Search the current state for an entry that matches this description - and update accordingly
-            let matched_position = self
-                .media
-                .iter()
-                .position(|media| media.matches(&self.transports, &offer, remote_media_desc));
+            // First thing: Search the current state for an entry that matches this description
+            let matched_position = (0..self.media.len()).find(|&position| {
+                !plan.matches_active_media(position)
+                    && self.media[position].matches(&self.transports, offer, remote_media_desc)
+            });
 
             if let Some(position) = matched_position {
-                self.update_active_media(requested_direction, self.media[position].id);
-                let media = self.media.remove(position);
-                response.push(SdpResponseEntry::Active(media.id));
-                new_state.push(media);
+                plan.entries.push(OfferPlanEntry::Matched {
+                    position,
+                    direction: requested_direction,
+                });
                 continue;
             }
 
             // Choose local media for this media description
-            let chosen_media = self.local_media.iter_mut().find_map(|(id, local_media)| {
+            let chosen_media = self.local_media.iter().find_map(|(id, local_media)| {
                 local_media
                     .maybe_use_for_offer(remote_media_desc)
                     .map(|config| (id, config))
             });
 
             let Some((local_media_id, chosen_codec)) = chosen_media else {
-                // no local media found for this
-                response.push(SdpResponseEntry::Rejected {
-                    mline: remote_media_desc.media.clone(),
-                    mid: remote_media_desc.mid.clone(),
-                });
-
-                log::debug!("Rejecting mline={mline}, no compatible local media found");
+                plan.entries.push(OfferPlanEntry::Rejected { mline });
                 continue;
             };
 
             // Get or create transport for the m-line
-            let transport_id =
-                self.get_or_create_established_transport(&new_state, &offer, remote_media_desc)?;
+            let transport = self.plan_offer_transport(&mut plan, offer, remote_media_desc)?;
 
-            let recv_fmtp = remote_media_desc
-                .fmtp
-                .iter()
-                .find(|f| f.format == chosen_codec.pt.remote)
-                .map(|f| f.params.to_string());
-
-            let dtmf = if let Some(dtmf_pt) = chosen_codec.dtmf_pt {
-                let fmtp = remote_media_desc
-                    .fmtp
-                    .iter()
-                    .find(|fmtp| fmtp.format == dtmf_pt.remote)
-                    .map(|fmtp| fmtp.params.to_string());
-
-                Some(NegotiatedDtmf { pt: dtmf_pt, fmtp })
-            } else {
-                None
-            };
-
-            let media_id = self.next_media_id.increment();
-            self.events
-                .push_back(SdpSessionEvent::MediaAdded(MediaAdded {
-                    id: media_id,
-                    transport_id: self.transports[transport_id].public_id,
-                    local_media_id,
-                    direction: chosen_codec.direction.into(),
-                    codec: NegotiatedCodec {
-                        pt: chosen_codec.pt,
-                        name: chosen_codec.codec.name.clone(),
-                        clock_rate: chosen_codec.codec.clock_rate,
-                        channels: chosen_codec.codec.channels,
-                        send_fmtp: chosen_codec.codec.fmtp.clone(),
-                        recv_fmtp,
-                        dtmf,
-                    },
-                }));
-
-            response.push(SdpResponseEntry::Active(media_id));
-
-            let (stream_id, track_id) = msid_to_ids(remote_media_desc.msid.as_ref());
-
-            new_state.push(Media {
-                id: media_id,
+            plan.entries.push(OfferPlanEntry::Add {
+                mline,
                 local_media_id,
-                media_type: remote_media_desc.media.media_type,
-                stream_id,
-                track_id,
-                use_avpf: is_avpf(&remote_media_desc.media.proto),
-                mid: remote_media_desc.mid.clone(),
-                direction: chosen_codec.direction,
-                ssrcs: MediaSsrcs::default(),
-                transport_id,
-                codec_pt: chosen_codec.pt,
-                codec: chosen_codec.codec,
-                rtx_pt: chosen_codec.rtx_pt,
-                dtmf_pt: chosen_codec.dtmf_pt,
-                accepts_nack: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                    fb.pt.matches(chosen_codec.pt.remote) && fb.kind == RtcpFeedbackKind::Nack
-                }),
-                accepts_nack_pli: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                    fb.pt.matches(chosen_codec.pt.remote) && fb.kind == RtcpFeedbackKind::NackPli
-                }),
-                accepts_ccm_fir: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                    fb.pt.matches(chosen_codec.pt.remote) && fb.kind == RtcpFeedbackKind::CcmFir
-                }),
-                accepts_transport_cc: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                    fb.pt.matches(chosen_codec.pt.remote)
-                        && fb.kind == RtcpFeedbackKind::TransportCC
-                }),
+                chosen_codec,
+                transport,
             });
         }
 
-        // Store new state and destroy all media sessions
-        let removed_media = replace(&mut self.media, new_state);
+        Ok(plan)
+    }
 
-        for media in removed_media {
+    /// Apply the changes [`plan_offer`](Self::plan_offer) planned for `offer`
+    fn apply_offer_plan(&mut self, offer: &SessionDescription, plan: OfferPlan) -> SdpAnswerState {
+        let mut new_transport_ids = vec![];
+
+        for new_transport in plan.new_transports {
+            let public_id = self.make_public_transport_id();
+
+            if new_transport.transport.rtcp_mux() {
+                self.transport_changes
+                    .push_back(TransportChange::CreateSocket(public_id));
+            } else {
+                self.transport_changes
+                    .push_back(TransportChange::CreateSocketPair(public_id));
+            }
+
+            new_transport_ids.push(self.transports.insert(EstablishedTransport {
+                public_id,
+                transport: new_transport.transport,
+                rtp_session: new_transport.rtp_session,
+                initial_remote_ice_candidates: new_transport.initial_remote_ice_candidates,
+            }));
+        }
+
+        let mut active_media: Vec<Option<Media>> =
+            take(&mut self.media).into_iter().map(Some).collect();
+        let mut new_state = vec![];
+        let mut response = vec![];
+
+        for entry in plan.entries {
+            match entry {
+                OfferPlanEntry::Matched {
+                    position,
+                    direction,
+                } => {
+                    let mut media = active_media[position]
+                        .take()
+                        .expect("plans match an active media at most once");
+
+                    change_media_direction(&mut self.events, &mut media, direction);
+                    response.push(SdpResponseEntry::Active(media.id));
+                    new_state.push(media);
+                }
+                OfferPlanEntry::Add {
+                    mline,
+                    local_media_id,
+                    chosen_codec,
+                    transport,
+                } => {
+                    let remote_media_desc = &offer.media_descriptions[mline];
+
+                    let transport_id = match transport {
+                        PlannedTransport::Established(id) => id,
+                        PlannedTransport::New(index) => new_transport_ids[index],
+                    };
+
+                    let recv_fmtp = remote_media_desc
+                        .fmtp
+                        .iter()
+                        .find(|f| f.format == chosen_codec.pt.remote)
+                        .map(|f| f.params.to_string());
+
+                    let dtmf = if let Some(dtmf_pt) = chosen_codec.dtmf_pt {
+                        let fmtp = remote_media_desc
+                            .fmtp
+                            .iter()
+                            .find(|fmtp| fmtp.format == dtmf_pt.remote)
+                            .map(|fmtp| fmtp.params.to_string());
+
+                        Some(NegotiatedDtmf { pt: dtmf_pt, fmtp })
+                    } else {
+                        None
+                    };
+
+                    let media_id = self.next_media_id.increment();
+                    self.events
+                        .push_back(SdpSessionEvent::MediaAdded(MediaAdded {
+                            id: media_id,
+                            transport_id: self.transports[transport_id].public_id,
+                            local_media_id,
+                            direction: chosen_codec.direction.into(),
+                            codec: NegotiatedCodec {
+                                pt: chosen_codec.pt,
+                                name: chosen_codec.codec.name.clone(),
+                                clock_rate: chosen_codec.codec.clock_rate,
+                                channels: chosen_codec.codec.channels,
+                                send_fmtp: chosen_codec.codec.fmtp.clone(),
+                                recv_fmtp,
+                                dtmf,
+                            },
+                        }));
+
+                    response.push(SdpResponseEntry::Active(media_id));
+
+                    let (stream_id, track_id) = msid_to_ids(remote_media_desc.msid.as_ref());
+
+                    new_state.push(Media {
+                        id: media_id,
+                        local_media_id,
+                        media_type: remote_media_desc.media.media_type,
+                        stream_id,
+                        track_id,
+                        use_avpf: is_avpf(&remote_media_desc.media.proto),
+                        mid: remote_media_desc.mid.clone(),
+                        direction: chosen_codec.direction,
+                        ssrcs: MediaSsrcs::default(),
+                        transport_id,
+                        codec_pt: chosen_codec.pt,
+                        codec: chosen_codec.codec,
+                        rtx_pt: chosen_codec.rtx_pt,
+                        dtmf_pt: chosen_codec.dtmf_pt,
+                        accepts_nack: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::Nack
+                        }),
+                        accepts_nack_pli: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::NackPli
+                        }),
+                        accepts_ccm_fir: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::CcmFir
+                        }),
+                        accepts_transport_cc: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::TransportCC
+                        }),
+                    });
+                }
+                OfferPlanEntry::Rejected { mline } => {
+                    let remote_media_desc = &offer.media_descriptions[mline];
+
+                    response.push(SdpResponseEntry::Rejected {
+                        mline: remote_media_desc.media.clone(),
+                        mid: remote_media_desc.mid.clone(),
+                    });
+
+                    log::debug!("Rejecting mline={mline}, no compatible local media found");
+                }
+            }
+        }
+
+        // Store new state and destroy all media sessions
+        self.media = new_state;
+
+        for media in active_media.into_iter().flatten() {
             self.events
                 .push_back(SdpSessionEvent::MediaRemoved(MediaRemoved {
                     id: media.id,
@@ -635,38 +806,34 @@ impl SdpSession {
 
         self.remove_unused_transports();
 
-        Ok(SdpAnswerState(response))
+        SdpAnswerState(response)
     }
 
-    /// Get or create a transport for the given media description
-    fn get_or_create_established_transport(
-        &mut self,
-        new_state: &[Media],
+    /// Get the transport for the given media description of an offer, or plan to create one
+    fn plan_offer_transport(
+        &self,
+        plan: &mut OfferPlan,
         session_desc: &SessionDescription,
         remote_media_desc: &MediaDescription,
-    ) -> Result<EstablishedTransportId, TransportCreateError> {
+    ) -> Result<PlannedTransport, TransportCreateError> {
         // See if there's a transport to be reused via BUNDLE group
         if let Some(mid) = &remote_media_desc.mid
-            && let Some(transport) = self.find_bundled_transport(new_state, session_desc, mid)
+            && let Some(transport) = self.find_bundled_transport(plan, session_desc, mid)
         {
             return Ok(transport);
         }
 
         // Try and match a transport using transport specific attributes
         if let Some(transport) =
-            self.find_similar_looking_transport(session_desc, remote_media_desc)
+            self.find_similar_looking_transport(plan, session_desc, remote_media_desc)
         {
             return Ok(transport);
         }
-
-        let id = self.make_public_transport_id();
 
         let transport = transport::create_from_offer(
             &self.dtls_context,
             &self.ice_credentials,
             &self.stun_servers,
-            &mut self.transport_changes,
-            id,
             self.config.enable_cryptex,
             session_desc,
             remote_media_desc,
@@ -678,84 +845,137 @@ impl SdpSession {
             .iter()
             .any(|fb| fb.kind == RtcpFeedbackKind::TransportCC);
 
-        Ok(self.transports.insert(EstablishedTransport {
-            public_id: id,
+        plan.new_transports.push(NewTransport {
             transport,
             rtp_session: RtpSession::new(remote_media_desc.rtcp_rsize, transport_cc),
             initial_remote_ice_candidates: remote_media_desc.ice_candidates.clone(),
-        }))
+        });
+
+        Ok(PlannedTransport::New(plan.new_transports.len() - 1))
     }
 
     fn find_bundled_transport(
         &self,
-        new_state: &[Media],
+        plan: &OfferPlan,
         offer: &SessionDescription,
         mid: &BytesStr,
-    ) -> Option<EstablishedTransportId> {
+    ) -> Option<PlannedTransport> {
         let group = offer
             .group
             .iter()
             .find(|g| g.typ == "BUNDLE" && g.mids.contains(mid))?;
 
-        new_state.iter().chain(&self.media).find_map(|media| {
-            let mid = media.mid.as_ref()?;
+        let planned_media = plan.entries.iter().filter_map(|entry| match entry {
+            OfferPlanEntry::Matched { position, .. } => {
+                let media = &self.media[*position];
+                Some((
+                    &media.mid,
+                    PlannedTransport::Established(media.transport_id),
+                ))
+            }
+            OfferPlanEntry::Add {
+                mline, transport, ..
+            } => Some((&offer.media_descriptions[*mline].mid, *transport)),
+            OfferPlanEntry::Rejected { .. } => None,
+        });
 
-            group
-                .mids
-                .iter()
-                .any(|v| v == mid.as_str())
-                .then_some(media.transport_id)
-        })
+        let unmatched_media = self
+            .media
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !plan.matches_active_media(*position))
+            .map(|(_, media)| {
+                (
+                    &media.mid,
+                    PlannedTransport::Established(media.transport_id),
+                )
+            });
+
+        planned_media
+            .chain(unmatched_media)
+            .find_map(|(mid, transport)| {
+                let mid = mid.as_ref()?;
+
+                group
+                    .mids
+                    .iter()
+                    .any(|v| v == mid.as_str())
+                    .then_some(transport)
+            })
     }
 
     /// Try and find a transport that matches the incoming SDP media using transport attributes instead of the BUNDLE group
     fn find_similar_looking_transport(
-        &mut self,
+        &self,
+        plan: &OfferPlan,
         session_desc: &SessionDescription,
         remote_media_desc: &MediaDescription,
-    ) -> Option<EstablishedTransportId> {
-        self.transports
-            .iter()
-            .find(|(_, t)| match t.transport.connectivity() {
-                Connectivity::Static {
-                    remote_rtp_address,
-                    remote_rtcp_address,
-                } => {
-                    let Ok((other_remote_rtp_addr, other_remote_rtcp_addr)) =
-                        transport::resolve::resolve_rtp_and_rtcp_address(
-                            session_desc,
-                            remote_media_desc,
-                        )
-                    else {
-                        return false;
-                    };
+    ) -> Option<PlannedTransport> {
+        let looks_similar =
+            |transport: &RtpTransport, initial_remote_ice_candidates: &[IceCandidate]| {
+                match transport.connectivity() {
+                    Connectivity::Static {
+                        remote_rtp_address,
+                        remote_rtcp_address,
+                    } => {
+                        let Ok((other_remote_rtp_addr, other_remote_rtcp_addr)) =
+                            transport::resolve::resolve_rtp_and_rtcp_address(
+                                session_desc,
+                                remote_media_desc,
+                            )
+                        else {
+                            return false;
+                        };
 
-                    *remote_rtp_address == other_remote_rtp_addr
-                        && *remote_rtcp_address == other_remote_rtcp_addr
+                        *remote_rtp_address == other_remote_rtp_addr
+                            && *remote_rtcp_address == other_remote_rtcp_addr
+                    }
+                    Connectivity::Ice(..) => {
+                        // Test if any of the host candidates have the same address
+                        initial_remote_ice_candidates.iter().any(|c| {
+                            c.typ == "host"
+                                && remote_media_desc
+                                    .ice_candidates
+                                    .iter()
+                                    .any(|rc| rc.typ == "host" && c.address == rc.address)
+                        })
+                    }
                 }
-                Connectivity::Ice(..) => {
-                    // Test if any of the host candidates have the same address
-                    t.initial_remote_ice_candidates.iter().any(|c| {
-                        c.typ == "host"
-                            && remote_media_desc
-                                .ice_candidates
-                                .iter()
-                                .any(|rc| rc.typ == "host" && c.address == rc.address)
-                    })
-                }
-            })
-            .map(|(t, _)| t)
+            };
+
+        let established = self
+            .transports
+            .iter()
+            .find(|(_, t)| looks_similar(&t.transport, &t.initial_remote_ice_candidates))
+            .map(|(id, _)| PlannedTransport::Established(id));
+
+        established.or_else(|| {
+            plan.new_transports
+                .iter()
+                .position(|t| looks_similar(&t.transport, &t.initial_remote_ice_candidates))
+                .map(PlannedTransport::New)
+        })
     }
 
     /// Receive a SDP answer after sending an offer.
+    ///
+    /// The session is left unchanged if an error is returned.
     pub fn receive_sdp_answer(&mut self, answer: SessionDescription) -> Result<(), SdpError> {
-        // Backlog of already received RTP/RTCP packets per transport before the setup was complete
-        // Will be handled at the end of SDP answer processing
-        let mut backlog_of_early_received_rtp_or_rtcp = HashMap::new();
+        let plan = self.plan_answer(&answer)?;
 
-        'next_media_desc: for (mline, remote_media_desc) in
-            answer.media_descriptions.iter().enumerate()
-        {
+        self.apply_answer_plan(&answer, plan);
+
+        Ok(())
+    }
+
+    /// Plan the changes that accept `answer`
+    fn plan_answer(&self, answer: &SessionDescription) -> Result<AnswerPlan, SdpError> {
+        let mut plan = AnswerPlan {
+            entries: vec![],
+            answered_transports: vec![],
+        };
+
+        for (mline, remote_media_desc) in answer.media_descriptions.iter().enumerate() {
             // Skip any rejected answers
             if remote_media_desc.direction == Direction::Inactive {
                 continue;
@@ -764,208 +984,262 @@ impl SdpSession {
             let requested_direction: DirectionBools = remote_media_desc.direction.flipped().into();
 
             // Try to match an active media session, while filtering out media that is to be deleted
-            for media in &mut self.media {
+            let matched_media = self.media.iter().find(|media| {
                 let offered_removal = self
                     .offered_changes
                     .iter()
                     .any(|c| matches!(c, PendingChange::RemoveMedia(id) if *id == media.id));
 
-                if offered_removal {
-                    // Ignore this active media since it's supposed to be removed
-                    continue;
-                }
+                !offered_removal && media.matches(&self.transports, answer, remote_media_desc)
+            });
 
-                if media.matches(&self.transports, &answer, remote_media_desc) {
-                    let media_id = media.id;
-                    self.update_active_media(requested_direction, media_id);
-                    continue 'next_media_desc;
-                }
+            if let Some(media) = matched_media {
+                plan.entries.push(AnswerPlanEntry::Matched {
+                    media_id: media.id,
+                    direction: requested_direction,
+                });
+                continue;
             }
 
             // Try to match a new media session
-            let offered_media_index =
-                self.offered_changes
-                    .iter()
-                    .position(|pending_change| match pending_change {
-                        PendingChange::AddMedia(pending_media) => pending_media.matches_answer(
-                            &self.transports,
-                            &self.offered_transports,
-                            remote_media_desc,
-                        ),
-                        PendingChange::RemoveMedia(..) => false,
-                        PendingChange::ChangeDirection(..) => false,
-                    });
-
-            if let Some(offered_media_index) = offered_media_index {
-                let PendingChange::AddMedia(pending_media) =
-                    &self.offered_changes[offered_media_index]
-                else {
-                    continue;
-                };
-
-                // Check which transport to use, (standalone or bundled)
-                let is_bundled = answer
-                    .group
-                    .iter()
-                    .any(|group| group.typ == "BUNDLE" && group.mids.contains(&pending_media.mid));
-
-                let transport_id = if is_bundled {
-                    pending_media.bundle_transport_id
-                } else {
-                    pending_media
-                        .standalone_transport_id
-                        .ok_or(SdpError::PeerDoesNotSupportBundling)?
-                };
-
-                // Build transport if necessary
-                let (transport_id, public_transport_id) = match transport_id {
-                    AnyTransportId::Established(id) => (id, self.transports[id].public_id),
-                    AnyTransportId::Offered(offered_id) => {
-                        let offered_transport = self
-                            .offered_transports
-                            .remove(offered_id)
-                            .expect("Internal references must be valid");
-
-                        let public_id = offered_transport.public_id;
-
-                        let (transport, early_received_rtp_or_rtcp) = offered_transport
-                            .build_from_answer(
-                                &self.dtls_context,
-                                &mut self.transport_changes,
-                                &answer,
+            let offered_media = self.offered_changes.iter().enumerate().find_map(
+                |(offered_index, pending_change)| match pending_change {
+                    PendingChange::AddMedia(pending_media)
+                        if !plan.accepts_offered_media(offered_index)
+                            && pending_media.matches_answer(
+                                &self.transports,
+                                &self.offered_transports,
                                 remote_media_desc,
-                            )?;
+                            ) =>
+                    {
+                        Some((offered_index, pending_media))
+                    }
+                    _ => None,
+                },
+            );
 
-                        // Enable twcc when transport-cc is mentioned anywhere
-                        let transport_cc = remote_media_desc
-                            .rtcp_fb
-                            .iter()
-                            .any(|fb| fb.kind == RtcpFeedbackKind::TransportCC);
+            let Some((offered_index, pending_media)) = offered_media else {
+                return Err(SdpError::AnswerContainsUnknownMedia { mline });
+            };
 
-                        let established_id = self.transports.insert(EstablishedTransport {
-                            public_id,
-                            transport,
-                            rtp_session: RtpSession::new(
-                                remote_media_desc.rtcp_rsize,
-                                transport_cc,
-                            ),
-                            initial_remote_ice_candidates: remote_media_desc.ice_candidates.clone(),
+            // Check which transport to use, (standalone or bundled)
+            let is_bundled = answer
+                .group
+                .iter()
+                .any(|group| group.typ == "BUNDLE" && group.mids.contains(&pending_media.mid));
+
+            let transport_id = if is_bundled {
+                pending_media.bundle_transport_id
+            } else {
+                pending_media
+                    .standalone_transport_id
+                    .ok_or(SdpError::PeerDoesNotSupportBundling)?
+            };
+
+            let transport = match transport_id {
+                AnyTransportId::Established(id) => PlannedTransport::Established(id),
+                AnyTransportId::Offered(offered_id) => {
+                    // Bundled media share the transport built for the first of them
+                    let answered = plan
+                        .answered_transports
+                        .iter()
+                        .position(|answered| answered.offered_id == offered_id);
+
+                    if let Some(index) = answered {
+                        PlannedTransport::New(index)
+                    } else {
+                        let negotiated = self.offered_transports[offered_id].negotiate_answer(
+                            &self.dtls_context,
+                            answer,
+                            remote_media_desc,
+                        )?;
+
+                        plan.answered_transports.push(AnsweredTransport {
+                            offered_id,
+                            mline,
+                            negotiated,
                         });
 
-                        // Update any other offered media using the bundled transport
-                        for offered_change in self
-                            .offered_changes
-                            .iter_mut()
-                            .chain(self.pending_changes.iter_mut())
-                        {
-                            if let PendingChange::AddMedia(offered_media) = offered_change {
-                                let offered_id = AnyTransportId::Offered(offered_id);
-                                let established_id = AnyTransportId::Established(established_id);
-
-                                if offered_media.bundle_transport_id == offered_id {
-                                    offered_media.bundle_transport_id = established_id;
-                                }
-
-                                if offered_media.standalone_transport_id == Some(offered_id) {
-                                    offered_media.standalone_transport_id = Some(established_id)
-                                }
-                            }
-                        }
-
-                        if !early_received_rtp_or_rtcp.is_empty() {
-                            backlog_of_early_received_rtp_or_rtcp
-                                .insert(established_id, early_received_rtp_or_rtcp);
-                        }
-
-                        (established_id, public_id)
+                        PlannedTransport::New(plan.answered_transports.len() - 1)
                     }
-                };
+                }
+            };
 
-                let PendingChange::AddMedia(offered_media) =
-                    &self.offered_changes[offered_media_index]
-                else {
-                    unreachable!("re-borrowing the same pending media as before")
-                };
+            let chosen_codec = self.local_media[pending_media.local_media_id]
+                .choose_codec_from_answer(remote_media_desc)
+                .ok_or(SdpError::AnswerHasNoValidCodecs)?;
 
-                let chosen_codec = self.local_media[offered_media.local_media_id]
-                    .choose_codec_from_answer(remote_media_desc)
-                    .ok_or(SdpError::AnswerHasNoValidCodecs)?;
+            plan.entries.push(AnswerPlanEntry::Add {
+                mline,
+                offered_index,
+                chosen_codec,
+                transport,
+            });
+        }
 
-                let recv_fmtp = remote_media_desc
-                    .fmtp
-                    .iter()
-                    .find(|f| f.format == chosen_codec.pt.remote)
-                    .map(|f| f.params.to_string());
+        Ok(plan)
+    }
 
-                let dtmf = if let Some(dtmf_pt) = chosen_codec.dtmf_pt {
-                    let fmtp = remote_media_desc
-                        .fmtp
-                        .iter()
-                        .find(|fmtp| fmtp.format == dtmf_pt.remote)
-                        .map(|fmtp| fmtp.params.to_string());
+    /// Apply the changes [`plan_answer`](Self::plan_answer) planned for `answer`
+    fn apply_answer_plan(&mut self, answer: &SessionDescription, plan: AnswerPlan) {
+        // Backlog of already received RTP/RTCP packets per transport before the setup was complete
+        // Will be handled at the end of SDP answer processing
+        let mut backlog_of_early_received_rtp_or_rtcp = HashMap::new();
 
-                    Some(NegotiatedDtmf { pt: dtmf_pt, fmtp })
-                } else {
-                    None
-                };
+        let mut answered_transport_ids = vec![];
 
-                self.events
-                    .push_back(SdpSessionEvent::MediaAdded(MediaAdded {
-                        id: offered_media.id,
-                        transport_id: public_transport_id,
-                        local_media_id: offered_media.local_media_id,
-                        direction: chosen_codec.direction.into(),
-                        codec: NegotiatedCodec {
-                            pt: chosen_codec.pt,
-                            name: chosen_codec.codec.name.clone(),
-                            clock_rate: chosen_codec.codec.clock_rate,
-                            channels: chosen_codec.codec.channels,
-                            send_fmtp: chosen_codec.codec.fmtp.clone(),
-                            recv_fmtp,
-                            dtmf,
-                        },
-                    }));
+        for answered in plan.answered_transports {
+            let remote_media_desc = &answer.media_descriptions[answered.mline];
 
-                let (stream_id, track_id) = msid_to_ids(remote_media_desc.msid.as_ref());
+            let offered_transport = self
+                .offered_transports
+                .remove(answered.offered_id)
+                .expect("Internal references must be valid");
 
-                self.media.push(Media {
-                    id: offered_media.id,
-                    local_media_id: offered_media.local_media_id,
-                    media_type: offered_media.media_type,
-                    use_avpf: offered_media.use_avpf,
-                    mid: remote_media_desc.mid.clone(),
-                    stream_id,
-                    track_id,
-                    direction: chosen_codec.direction,
-                    ssrcs: MediaSsrcs::default(),
-                    transport_id,
-                    codec_pt: chosen_codec.pt,
-                    codec: chosen_codec.codec,
-                    rtx_pt: chosen_codec.rtx_pt,
-                    dtmf_pt: chosen_codec.dtmf_pt,
-                    accepts_nack: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                        fb.pt.matches(chosen_codec.pt.remote) && fb.kind == RtcpFeedbackKind::Nack
-                    }),
-                    accepts_nack_pli: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                        fb.pt.matches(chosen_codec.pt.remote)
-                            && fb.kind == RtcpFeedbackKind::NackPli
-                    }),
-                    accepts_ccm_fir: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                        fb.pt.matches(chosen_codec.pt.remote) && fb.kind == RtcpFeedbackKind::CcmFir
-                    }),
-                    accepts_transport_cc: remote_media_desc.rtcp_fb.iter().any(|fb| {
-                        fb.pt.matches(chosen_codec.pt.remote)
-                            && fb.kind == RtcpFeedbackKind::TransportCC
-                    }),
-                });
+            let public_id = offered_transport.public_id;
 
-                // remove the matched pending added media to avoid doubly matching it
-                self.offered_changes.remove(offered_media_index);
+            let (transport, early_received_rtp_or_rtcp) = offered_transport.build_from_answer(
+                answered.negotiated,
+                &mut self.transport_changes,
+                answer,
+                remote_media_desc,
+            );
 
-                continue 'next_media_desc;
+            // Enable twcc when transport-cc is mentioned anywhere
+            let transport_cc = remote_media_desc
+                .rtcp_fb
+                .iter()
+                .any(|fb| fb.kind == RtcpFeedbackKind::TransportCC);
+
+            let established_id = self.transports.insert(EstablishedTransport {
+                public_id,
+                transport,
+                rtp_session: RtpSession::new(remote_media_desc.rtcp_rsize, transport_cc),
+                initial_remote_ice_candidates: remote_media_desc.ice_candidates.clone(),
+            });
+
+            // Update any pending media using the bundled transport
+            for pending_change in &mut self.pending_changes {
+                if let PendingChange::AddMedia(pending_media) = pending_change {
+                    let offered_id = AnyTransportId::Offered(answered.offered_id);
+                    let established_id = AnyTransportId::Established(established_id);
+
+                    if pending_media.bundle_transport_id == offered_id {
+                        pending_media.bundle_transport_id = established_id;
+                    }
+
+                    if pending_media.standalone_transport_id == Some(offered_id) {
+                        pending_media.standalone_transport_id = Some(established_id)
+                    }
+                }
             }
 
-            return Err(SdpError::AnswerContainsUnknownMedia { mline });
+            if !early_received_rtp_or_rtcp.is_empty() {
+                backlog_of_early_received_rtp_or_rtcp
+                    .insert(established_id, early_received_rtp_or_rtcp);
+            }
+
+            answered_transport_ids.push(established_id);
+        }
+
+        for entry in plan.entries {
+            match entry {
+                AnswerPlanEntry::Matched {
+                    media_id,
+                    direction,
+                } => {
+                    self.update_active_media(direction, media_id);
+                }
+                AnswerPlanEntry::Add {
+                    mline,
+                    offered_index,
+                    chosen_codec,
+                    transport,
+                } => {
+                    let remote_media_desc = &answer.media_descriptions[mline];
+
+                    let transport_id = match transport {
+                        PlannedTransport::Established(id) => id,
+                        PlannedTransport::New(index) => answered_transport_ids[index],
+                    };
+
+                    let PendingChange::AddMedia(offered_media) =
+                        &self.offered_changes[offered_index]
+                    else {
+                        unreachable!("plans only accept offered media")
+                    };
+
+                    let recv_fmtp = remote_media_desc
+                        .fmtp
+                        .iter()
+                        .find(|f| f.format == chosen_codec.pt.remote)
+                        .map(|f| f.params.to_string());
+
+                    let dtmf = if let Some(dtmf_pt) = chosen_codec.dtmf_pt {
+                        let fmtp = remote_media_desc
+                            .fmtp
+                            .iter()
+                            .find(|fmtp| fmtp.format == dtmf_pt.remote)
+                            .map(|fmtp| fmtp.params.to_string());
+
+                        Some(NegotiatedDtmf { pt: dtmf_pt, fmtp })
+                    } else {
+                        None
+                    };
+
+                    self.events
+                        .push_back(SdpSessionEvent::MediaAdded(MediaAdded {
+                            id: offered_media.id,
+                            transport_id: self.transports[transport_id].public_id,
+                            local_media_id: offered_media.local_media_id,
+                            direction: chosen_codec.direction.into(),
+                            codec: NegotiatedCodec {
+                                pt: chosen_codec.pt,
+                                name: chosen_codec.codec.name.clone(),
+                                clock_rate: chosen_codec.codec.clock_rate,
+                                channels: chosen_codec.codec.channels,
+                                send_fmtp: chosen_codec.codec.fmtp.clone(),
+                                recv_fmtp,
+                                dtmf,
+                            },
+                        }));
+
+                    let (stream_id, track_id) = msid_to_ids(remote_media_desc.msid.as_ref());
+
+                    self.media.push(Media {
+                        id: offered_media.id,
+                        local_media_id: offered_media.local_media_id,
+                        media_type: offered_media.media_type,
+                        use_avpf: offered_media.use_avpf,
+                        mid: remote_media_desc.mid.clone(),
+                        stream_id,
+                        track_id,
+                        direction: chosen_codec.direction,
+                        ssrcs: MediaSsrcs::default(),
+                        transport_id,
+                        codec_pt: chosen_codec.pt,
+                        codec: chosen_codec.codec,
+                        rtx_pt: chosen_codec.rtx_pt,
+                        dtmf_pt: chosen_codec.dtmf_pt,
+                        accepts_nack: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::Nack
+                        }),
+                        accepts_nack_pli: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::NackPli
+                        }),
+                        accepts_ccm_fir: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::CcmFir
+                        }),
+                        accepts_transport_cc: remote_media_desc.rtcp_fb.iter().any(|fb| {
+                            fb.pt.matches(chosen_codec.pt.remote)
+                                && fb.kind == RtcpFeedbackKind::TransportCC
+                        }),
+                    });
+                }
+            }
         }
 
         // remove all media that is pending removal
@@ -1018,8 +1292,6 @@ impl SdpSession {
         }
 
         self.remove_unused_transports();
-
-        Ok(())
     }
 
     fn update_active_media(&mut self, requested_direction: DirectionBools, media_id: MediaId) {
@@ -1029,16 +1301,7 @@ impl SdpSession {
             .find(|media| media.id == media_id)
             .expect("media_id must be valid");
 
-        if media.direction != requested_direction {
-            self.events
-                .push_back(SdpSessionEvent::MediaChanged(MediaChanged {
-                    id: media_id,
-                    old_direction: media.direction.into(),
-                    new_direction: requested_direction.into(),
-                }));
-
-            media.direction = requested_direction;
-        }
+        change_media_direction(&mut self.events, media, requested_direction);
     }
 
     fn remove_unused_transports(&mut self) {
@@ -2084,6 +2347,23 @@ impl SdpSession {
             .values()
             .map(|t| t.transport.connection_state())
             .min()
+    }
+}
+
+/// Set the direction of `media`, reporting a change as [`SdpSessionEvent::MediaChanged`]
+fn change_media_direction(
+    events: &mut VecDeque<SdpSessionEvent>,
+    media: &mut Media,
+    requested_direction: DirectionBools,
+) {
+    if media.direction != requested_direction {
+        events.push_back(SdpSessionEvent::MediaChanged(MediaChanged {
+            id: media.id,
+            old_direction: media.direction.into(),
+            new_direction: requested_direction.into(),
+        }));
+
+        media.direction = requested_direction;
     }
 }
 
