@@ -6,14 +6,14 @@ use crate::transaction::consts::T4;
 use crate::transport::{OutgoingRequest, TargetTransportInfo};
 use crate::{Endpoint, Request, Result};
 use sip_types::{CodeKind, Method};
-use std::time::Instant;
-use tokio::time::{timeout, timeout_at};
+use std::time::{Duration, Instant};
+use tokio::time::timeout_at;
 
 /// Client non-INVITE transaction. Used to receive responses to a sent request.
 ///
 /// Dropping it prematurely may result in an invalid transaction and it cannot be guaranteed
 /// that the peer has received the request, as the transaction is also responsible
-/// for retransmitting the original request until a response is received or the
+/// for retransmitting the original request until a final response is received or the
 /// timeout is triggered.
 #[must_use]
 #[derive(Debug)]
@@ -21,6 +21,9 @@ pub struct ClientTsx {
     registration: Option<TsxRegistration>,
     request: OutgoingRequest,
     timeout: Instant,
+    /// Timer E, retransmits the request over unreliable transports
+    retransmit_at: Instant,
+    retransmit_interval: Duration,
     state: State,
 }
 
@@ -71,12 +74,14 @@ impl ClientTsx {
             .send_outgoing_request(&mut request)
             .await?;
 
-        let timeout = Instant::now() + T1 * 64;
+        let now = Instant::now();
 
         Ok(Self {
             registration: Some(registration),
             request,
-            timeout,
+            timeout: now + T1 * 64,
+            retransmit_at: now + T1,
+            retransmit_interval: T1,
             state: State::Init,
         })
     }
@@ -102,9 +107,10 @@ impl ClientTsx {
         };
 
         match self.state {
-            State::Init if !self.request.parts.transport.is_reliable() => {
+            State::Init | State::Proceeding if !self.request.parts.transport.is_reliable() => {
                 loop {
-                    let receive = timeout(T2, registration.receive_response());
+                    let receive =
+                        timeout_at(self.retransmit_at.into(), registration.receive_response());
 
                     match timeout_at(self.timeout.into(), receive).await {
                         Ok(Ok(msg)) => return self.handle_msg(msg),
@@ -114,6 +120,12 @@ impl ClientTsx {
                                 .endpoint
                                 .send_outgoing_request(&mut self.request)
                                 .await?;
+
+                            self.retransmit_interval = match self.state {
+                                State::Proceeding => T2,
+                                _ => (self.retransmit_interval * 2).min(T2),
+                            };
+                            self.retransmit_at = Instant::now() + self.retransmit_interval;
                         }
                         Err(_) => return Err(Error::RequestTimedOut),
                     }
