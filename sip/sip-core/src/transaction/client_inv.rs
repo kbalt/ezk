@@ -1,6 +1,6 @@
 use super::consts::T1;
 use super::key::TsxKey;
-use super::{TsxRegistration, TsxResponse};
+use super::{ClientTsx, TsxRegistration, TsxResponse};
 use crate::Result;
 use crate::error::Error;
 use crate::transport::{OutgoingParts, OutgoingRequest, TargetTransportInfo};
@@ -27,6 +27,7 @@ pub struct ClientInvTsx {
     request: OutgoingRequest,
     timeout: Instant,
     state: State,
+    cancel: Cancel,
 }
 
 #[derive(Debug)]
@@ -36,6 +37,14 @@ enum State {
     Accepted,
     Completed,
     Terminated,
+}
+
+#[derive(Debug, PartialEq)]
+enum Cancel {
+    NotRequested,
+    /// Requested before a provisional response, sent with the first one
+    Pending,
+    Sent,
 }
 
 impl ClientInvTsx {
@@ -80,12 +89,50 @@ impl ClientInvTsx {
             request,
             timeout,
             state: State::Init,
+            cancel: Cancel::NotRequested,
         })
     }
 
     /// Returns the request the transaction was created from
     pub fn request(&self) -> &OutgoingRequest {
         &self.request
+    }
+
+    /// Cancel the INVITE, the CANCEL is sent once a provisional response was received and not after a final response
+    pub async fn cancel(&mut self) -> Result<()> {
+        // https://www.rfc-editor.org/rfc/rfc3261.html#section-9.1
+        match (&self.state, &self.cancel) {
+            (State::Init, Cancel::NotRequested) => self.cancel = Cancel::Pending,
+            (State::Proceeding, Cancel::NotRequested) => self.send_cancel().await?,
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn send_cancel(&mut self) -> Result<()> {
+        let registration = self
+            .registration
+            .as_ref()
+            .expect("registration exists until a final response");
+
+        let cancel = create_cancel(&self.request)?;
+
+        let tsx_key =
+            TsxKey::client_with_branch(registration.tsx_key.branch().clone(), &Method::CANCEL);
+        let cancel_registration = TsxRegistration::create(registration.endpoint.clone(), tsx_key);
+
+        let mut transaction = ClientTsx::send_registered(cancel_registration, cancel).await?;
+
+        self.cancel = Cancel::Sent;
+        self.timeout = self.timeout.min(Instant::now() + T1 * 64);
+
+        // The CANCEL transaction completes independently of the INVITE transaction
+        tokio::spawn(async move {
+            let _ = transaction.receive_final().await;
+        });
+
+        Ok(())
     }
 
     /// Receive one or more responses.
@@ -121,14 +168,14 @@ impl ClientInvTsx {
 
                             n *= 2;
                         }
-                        Err(_) => return Err(Error::RequestTimedOut),
+                        Err(_) => return self.timed_out(),
                     }
                 }
             }
             State::Init | State::Proceeding => {
                 match timeout_at(self.timeout.into(), registration.receive_response()).await {
                     Ok(msg) => self.handle_msg(msg).await,
-                    Err(_) => Err(Error::RequestTimedOut),
+                    Err(_) => self.timed_out(),
                 }
             }
             State::Accepted => {
@@ -144,11 +191,30 @@ impl ClientInvTsx {
         }
     }
 
+    /// Timeout without a final response, which ends a cancelled INVITE transaction without error
+    fn timed_out(&mut self) -> Result<Option<TsxResponse>> {
+        if self.cancel != Cancel::Sent {
+            return Err(Error::RequestTimedOut);
+        }
+
+        self.registration = None;
+        self.state = State::Terminated;
+
+        Ok(None)
+    }
+
     async fn handle_msg(&mut self, msg: TsxResponse) -> Result<Option<TsxResponse>> {
         match msg.line.code.kind() {
             CodeKind::Provisional => {
-                self.timeout = Instant::now() + T1 * 240; // 2 minutes
                 self.state = State::Proceeding;
+
+                if self.cancel != Cancel::Sent {
+                    self.timeout = Instant::now() + T1 * 240; // 2 minutes
+                }
+
+                if self.cancel == Cancel::Pending {
+                    self.send_cancel().await?;
+                }
             }
             CodeKind::Success => {
                 self.timeout = Instant::now() + T1 * 64;
@@ -189,6 +255,53 @@ impl ClientInvTsx {
 
         Ok(Some(msg))
     }
+}
+
+fn create_cancel(request: &OutgoingRequest) -> Result<OutgoingRequest, HeaderError> {
+    let mut headers = Headers::with_capacity(7);
+
+    let via = request
+        .msg
+        .headers
+        .get_raw(&Name::VIA)
+        .next()
+        .ok_or_else(|| HeaderError::missing(Name::VIA))?;
+
+    headers.insert(Name::VIA, via.clone());
+    request.msg.headers.clone_into(&mut headers, Name::FROM)?;
+    request.msg.headers.clone_into(&mut headers, Name::TO)?;
+    request
+        .msg
+        .headers
+        .clone_into(&mut headers, Name::CALL_ID)?;
+    headers.insert_named(&MaxForwards(70));
+
+    let cseq = request.msg.headers.get_named::<CSeq>()?;
+
+    headers.insert_named(&CSeq {
+        cseq: cseq.cseq,
+        method: Method::CANCEL,
+    });
+
+    if request.msg.headers.contains(&Name::ROUTE) {
+        request.msg.headers.clone_into(&mut headers, Name::ROUTE)?;
+    }
+
+    Ok(OutgoingRequest {
+        msg: Request {
+            line: RequestLine {
+                method: Method::CANCEL,
+                uri: request.msg.line.uri.clone(),
+            },
+            headers,
+            body: Bytes::new(),
+        },
+        parts: OutgoingParts {
+            transport: request.parts.transport.clone(),
+            destination: request.parts.destination,
+            buffer: Default::default(),
+        },
+    })
 }
 
 fn create_ack(

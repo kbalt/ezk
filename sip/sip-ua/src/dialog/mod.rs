@@ -203,14 +203,16 @@ impl Dialog {
                 response.msg.headers.insert_named(self.endpoint.allowed());
             }
 
-            if let 200..=299 = code {
-                if request.base_headers.to.tag.is_none() {
-                    // Add To-tag to success response to create dialog
-                    response.msg.headers.edit(Name::TO, |to: &mut FromTo| {
-                        to.tag.clone_from(&self.local_fromto.tag);
-                    })?;
-                }
+            if let 101..=299 = code
+                && request.base_headers.to.tag.is_none()
+            {
+                // https://www.rfc-editor.org/rfc/rfc3261.html#section-8.2.6.2
+                response.msg.headers.edit(Name::TO, |to: &mut FromTo| {
+                    to.tag.clone_from(&self.local_fromto.tag);
+                })?;
+            }
 
+            if let 200..=299 = code {
                 response.msg.headers.insert_named(self.endpoint.supported());
             }
         }

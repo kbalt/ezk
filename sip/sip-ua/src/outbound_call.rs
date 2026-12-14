@@ -201,8 +201,13 @@ impl<M: MediaBackend> OutboundCall<M> {
             return completed.terminate().await;
         }
 
-        if let Some(inner) = self.state.take() {
-            inner.initiator.cancel().await?;
+        if let Some(OutboundCallState {
+            initiator, earlies, ..
+        }) = self.state.take()
+        {
+            // The initiator handles the responses of dropped early dialogs
+            drop(earlies);
+            initiator.cancel().await?;
         };
 
         Ok(())
@@ -330,8 +335,12 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
 
     /// Terminate the completed call
     pub async fn terminate(mut self) -> Result<(), AuthError<AuthenticatorError>> {
+        self.earlies.clear();
+
         let ack = self.initiator.create_ack(&self.session).await?;
         self.initiator.acknowledge(&self.session, ack).await?;
+
+        tokio::spawn(self.initiator.terminate_remaining_sessions());
 
         self.session.terminate().await?;
         Ok(())
@@ -339,11 +348,9 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
 
     /// Complete the call setup & SDP handshake
     ///
-    /// Cancels all pending early dialogs
+    /// Abandons all other early dialogs
     pub async fn finish(mut self) -> Result<Call<M>, MakeCallCompletionError<M::Error>> {
-        for (early, _) in self.earlies {
-            tokio::spawn(early.cancel());
-        }
+        self.earlies.clear();
 
         let remote_sdp = self.early_sdp.or_else(|| extract_sdp(&self.final_response));
 
@@ -352,6 +359,8 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
         } else {
             let ack = self.initiator.create_ack(&self.session).await?;
             self.initiator.acknowledge(&self.session, ack).await?;
+
+            tokio::spawn(self.initiator.terminate_remaining_sessions());
 
             self.session.terminate().await?;
             return Err(MakeCallCompletionError::MissingSdpInResponse);
@@ -378,26 +387,7 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
             .acknowledge(&self.session, pending_ack)
             .await?;
 
-        tokio::spawn(async move {
-            while let Ok(event) = self.initiator.receive().await {
-                match event {
-                    Response::Provisional(..) => {}
-                    Response::Failure(..) => break,
-                    Response::Early(early, ..) => {
-                        tokio::spawn(early.cancel());
-                    }
-                    Response::Session(mut session, ..) => {
-                        if let Ok(ack) = self.initiator.create_ack(&session).await
-                            && self.initiator.acknowledge(&session, ack).await.is_ok()
-                        {
-                            let _ = session.terminate().await;
-                        }
-                    }
-                    Response::EarlyEvent => {}
-                    Response::Finished => break,
-                }
-            }
-        });
+        tokio::spawn(self.initiator.terminate_remaining_sessions());
 
         Ok(Call::new(self.session, self.media))
     }

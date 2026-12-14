@@ -57,6 +57,15 @@ impl ClientTsx {
         );
 
         request.msg.headers.insert_named_front(&via);
+
+        Self::send_registered(registration, request).await
+    }
+
+    /// Internal: Send `request`, which already carries the Via of `registration`
+    pub(crate) async fn send_registered(
+        registration: TsxRegistration,
+        mut request: OutgoingRequest,
+    ) -> Result<Self> {
         registration
             .endpoint
             .send_outgoing_request(&mut request)

@@ -1,0 +1,209 @@
+//! Scripted UAS on a raw UDP socket and the UAC side of the calls it answers.
+#![allow(dead_code)]
+
+use ezk_sip_ua::{MediaBackend, OutboundCall, dialog::DialogLayer, invite::InviteLayer};
+use sdp_types::SessionDescription;
+use sip_auth::NoopAuthenticator;
+use sip_core::Endpoint;
+use sip_types::header::typed::Contact;
+use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use tokio::{net::UdpSocket, time::timeout};
+
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(crate) const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+
+/// Endpoint of the UAC and its Contact
+pub(crate) async fn endpoint() -> TestResult<(Endpoint, Contact)> {
+    let mut builder = Endpoint::builder();
+    let transport = builder.bind_udp("127.0.0.1:0".parse()?).await?;
+    builder.add_layer(DialogLayer::default());
+    builder.add_layer(InviteLayer::default());
+
+    let contact = Contact::new(format!("<sip:alice@{}>", transport.bound()).parse()?);
+
+    Ok((builder.build(), contact))
+}
+
+pub(crate) async fn make_call(target: &str) -> TestResult<OutboundCall<EchoMedia>> {
+    let (endpoint, contact) = endpoint().await?;
+
+    Ok(OutboundCall::make(
+        endpoint,
+        NoopAuthenticator,
+        "<sip:alice@example.org>".parse()?,
+        contact,
+        target.parse()?,
+        EchoMedia,
+    )
+    .await?)
+}
+
+/// Scripted UAS on a raw UDP socket
+pub(crate) struct Peer {
+    socket: UdpSocket,
+    client: Option<SocketAddr>,
+    invite: Option<String>,
+}
+
+impl Peer {
+    pub(crate) async fn new() -> Self {
+        Self {
+            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            client: None,
+            invite: None,
+        }
+    }
+
+    pub(crate) fn uri(&self) -> String {
+        format!("sip:bob@{}", self.socket.local_addr().unwrap())
+    }
+
+    /// Receive the next request, skipping retransmissions of the INVITE
+    pub(crate) async fn recv_any(&mut self) -> String {
+        loop {
+            let mut buffer = [0; 8192];
+            let (length, source) = self.socket.recv_from(&mut buffer).await.unwrap();
+            let request = String::from_utf8(buffer[..length].to_vec()).unwrap();
+
+            if self.invite.as_ref() == Some(&request) {
+                continue;
+            }
+
+            if request.starts_with("INVITE ") {
+                self.invite = Some(request.clone());
+            }
+
+            self.client = Some(source);
+            return request;
+        }
+    }
+
+    /// Receive the next request within `duration`, skipping retransmissions of the INVITE
+    pub(crate) async fn try_recv_any(&mut self, duration: Duration) -> Option<String> {
+        timeout(duration, self.recv_any()).await.ok()
+    }
+
+    pub(crate) async fn recv(&mut self, method: &str) -> String {
+        let request = self.recv_any().await;
+        assert!(request.starts_with(&format!("{method} ")), "{request}");
+        request
+    }
+
+    /// Respond to `request`, a `to_tag` adds the tag and the Contact of this peer
+    pub(crate) async fn respond(
+        &self,
+        request: &str,
+        status: &str,
+        to_tag: Option<&str>,
+        sdp: Option<&str>,
+    ) {
+        let mut response = format!("SIP/2.0 {status}\r\n");
+        for name in ["Via", "From", "Call-ID", "CSeq"] {
+            response.push_str(&format!("{name}: {}\r\n", header(request, name)));
+        }
+
+        if let Some(to_tag) = to_tag {
+            response.push_str(&format!("To: {};tag={to_tag}\r\n", header(request, "To")));
+            response.push_str(&format!("Contact: <{}>\r\n", self.uri()));
+        } else {
+            response.push_str(&format!("To: {}\r\n", header(request, "To")));
+        }
+
+        let body = sdp.unwrap_or_default();
+        if sdp.is_some() {
+            response.push_str("Content-Type: application/sdp\r\n");
+        }
+        response.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+
+        self.socket
+            .send_to(response.as_bytes(), self.client.unwrap())
+            .await
+            .unwrap();
+    }
+
+    pub(crate) fn assert_ack(&self, ack: &str, invite: &str, to_tag: &str) {
+        assert!(ack.starts_with("ACK "), "{ack}");
+        assert_eq!(uri(ack), self.uri());
+        assert_ne!(branch(ack), branch(invite));
+        assert_eq!(cseq(ack, "ACK"), cseq(invite, "INVITE"));
+        assert_eq!(header(ack, "Call-ID"), header(invite, "Call-ID"));
+        assert_eq!(tag(header(ack, "To")), Some(to_tag));
+    }
+
+    pub(crate) fn assert_bye(&self, bye: &str, invite: &str, to_tag: &str) {
+        assert_eq!(uri(bye), self.uri());
+        assert_eq!(cseq(bye, "BYE"), cseq(invite, "INVITE") + 1);
+        assert_eq!(header(bye, "Call-ID"), header(invite, "Call-ID"));
+        assert_eq!(tag(header(bye, "To")), Some(to_tag));
+    }
+}
+
+/// Values of all `name` rows of a message
+pub(crate) fn headers<'a>(message: &'a str, name: &str) -> Vec<&'a str> {
+    message
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
+pub(crate) fn header<'a>(message: &'a str, name: &str) -> &'a str {
+    headers(message, name)
+        .first()
+        .unwrap_or_else(|| panic!("missing {name} header in {message}"))
+}
+
+pub(crate) fn uri(request: &str) -> &str {
+    request.split_whitespace().nth(1).unwrap()
+}
+
+pub(crate) fn branch(request: &str) -> &str {
+    header(request, "Via")
+        .split(';')
+        .find_map(|parameter| parameter.strip_prefix("branch="))
+        .expect("Via must contain branch")
+}
+
+pub(crate) fn tag(value: &str) -> Option<&str> {
+    value
+        .split(';')
+        .find_map(|parameter| parameter.trim().strip_prefix("tag="))
+}
+
+pub(crate) fn cseq(request: &str, method: &str) -> u32 {
+    let (number, actual_method) = header(request, "CSeq").split_once(' ').unwrap();
+    assert_eq!(actual_method, method);
+    number.parse().unwrap()
+}
+
+pub(crate) struct EchoMedia;
+
+impl MediaBackend for EchoMedia {
+    type Error = Infallible;
+    type Event = Infallible;
+
+    fn has_media(&self) -> bool {
+        false
+    }
+
+    async fn create_sdp_offer(&mut self) -> Result<SessionDescription, Self::Error> {
+        unreachable!("no offer is created")
+    }
+
+    async fn receive_sdp_answer(&mut self, _: SessionDescription) -> Result<(), Self::Error> {
+        unreachable!("no offer is created")
+    }
+
+    async fn receive_sdp_offer(
+        &mut self,
+        offer: SessionDescription,
+    ) -> Result<SessionDescription, Self::Error> {
+        Ok(offer)
+    }
+
+    async fn run(&mut self) -> Result<Self::Event, Self::Error> {
+        std::future::pending().await
+    }
+}

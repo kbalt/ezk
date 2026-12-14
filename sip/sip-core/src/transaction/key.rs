@@ -97,6 +97,16 @@ impl TsxKey {
         }))
     }
 
+    /// Client key of a request that uses the Via `branch` of another request
+    #[inline]
+    pub(crate) fn client_with_branch(branch: BytesStr, method: &Method) -> Self {
+        TsxKey(Repr::RFC3261(Rfc3261 {
+            role: Role::Client,
+            branch,
+            method: filter_method(method),
+        }))
+    }
+
     #[inline]
     pub fn branch(&self) -> &BytesStr {
         match &self.0 {
