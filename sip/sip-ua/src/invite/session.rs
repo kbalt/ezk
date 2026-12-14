@@ -1,5 +1,6 @@
 use super::Inner;
 use super::timer::SessionTimer;
+use crate::auth::{AuthError, AuthenticatorError, RequestAuth};
 use crate::dialog::{Dialog, UsageGuard};
 use crate::invite::AwaitedAck;
 use sip_core::transaction::consts::T4;
@@ -43,8 +44,22 @@ pub struct InviteSession {
 pub enum SessionRefreshError {
     #[error(transparent)]
     Core(#[from] sip_core::Error),
+    #[error("Authentication of INVITE request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of INVITE request was rejected too often")]
+    TooManyRejections,
     #[error("Unexpected status code {0:?}")]
     UnexpectedStatus(StatusCode),
+}
+
+impl From<AuthError<AuthenticatorError>> for SessionRefreshError {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)] // TODO address this
@@ -104,34 +119,28 @@ impl InviteSession {
         }
     }
 
-    pub async fn run(&mut self) -> Result<InviteSessionEvent> {
+    pub async fn run(&mut self) -> Result<InviteSessionEvent, AuthError<AuthenticatorError>> {
         select! {
             _ = self.session_timer.wait() => {
                self.handle_session_timer().await
             }
             event = self.usage_events.recv() => {
-                self.handle_usage_event(event).await
+                Ok(self.handle_usage_event(event).await?)
             }
         }
     }
 
-    pub async fn terminate(&mut self) -> Result<TsxResponse, sip_core::Error> {
+    pub async fn terminate(&mut self) -> Result<TsxResponse, AuthError<AuthenticatorError>> {
         self.inner.state.lock().await.set_terminated();
 
-        let request = self.dialog.create_request(Method::BYE, None);
-
-        let mut target_tp_info = self.dialog.target_tp_info.lock().await;
-
-        let mut transaction = self
-            .endpoint
-            .send_request(request, &mut target_tp_info)
+        let response = self
+            .dialog
+            .send_request(|| self.dialog.create_request(Method::BYE, None))
             .await?;
 
-        drop(target_tp_info);
+        let sent_over_udp = response.tp_info.transport.is_udp();
 
-        let response = transaction.receive_final().await?;
-
-        if transaction.request().parts.transport.is_udp() {
+        if sent_over_udp {
             self.linger_after_bye();
         }
 
@@ -194,7 +203,9 @@ impl InviteSession {
         }
     }
 
-    async fn handle_session_timer(&mut self) -> Result<InviteSessionEvent> {
+    async fn handle_session_timer(
+        &mut self,
+    ) -> Result<InviteSessionEvent, AuthError<AuthenticatorError>> {
         match (self.role, self.session_timer.refresher) {
             (_, Refresher::Unspecified) => unreachable!(),
             (Role::Uac, Refresher::Uac) | (Role::Uas, Refresher::Uas) => {
@@ -216,44 +227,66 @@ impl InviteSession {
     pub async fn refresh(&mut self) -> Result<(), SessionRefreshError> {
         self.session_timer.reset();
 
-        let mut invite = self.dialog.create_request(Method::INVITE, None);
-        self.session_timer.populate_refresh(&mut invite);
+        let mut authenticator = self.dialog.authenticator.clone();
+        let mut auth = RequestAuth::default();
 
-        let mut target_tp_info = self.dialog.target_tp_info.lock().await;
+        'authorize: loop {
+            let mut transaction = {
+                let mut target_tp_info = self.dialog.target_tp_info.lock().await;
 
-        let mut transaction = self
-            .endpoint
-            .send_invite(invite, &mut target_tp_info)
-            .await?;
+                let mut invite = self.dialog.create_request(Method::INVITE, None);
+                self.session_timer.populate_refresh(&mut invite);
 
-        drop(target_tp_info);
+                auth.authorize(&mut authenticator, &mut invite);
 
-        let mut ack = None;
+                self.endpoint
+                    .send_invite(invite, &mut target_tp_info)
+                    .await?
+            };
 
-        while let Some(response) = transaction.receive().await? {
-            match response.line.code.kind() {
-                CodeKind::Provisional => { /* ignore */ }
-                CodeKind::Success => {
-                    let ack = if let Some(ack) = &mut ack {
-                        ack
-                    } else {
-                        let ack_req =
-                            super::create_ack(&self.dialog, response.base_headers.cseq.cseq)
-                                .await?;
+            let mut ack = None;
 
-                        ack.insert(ack_req)
-                    };
+            while let Some(response) = transaction.receive().await? {
+                match response.line.code.kind() {
+                    CodeKind::Provisional => { /* ignore */ }
+                    CodeKind::Success => {
+                        let ack = if let Some(ack) = &mut ack {
+                            ack
+                        } else {
+                            let ack_req = super::create_ack(
+                                &self.dialog,
+                                &transaction.request().msg,
+                                response.base_headers.cseq.cseq,
+                            )
+                            .await?;
 
-                    self.endpoint
-                        .send_outgoing_request(ack)
-                        .await
-                        .map_err(sip_core::Error::from)?;
+                            ack.insert(ack_req)
+                        };
+
+                        self.endpoint
+                            .send_outgoing_request(ack)
+                            .await
+                            .map_err(sip_core::Error::from)?;
+                    }
+                    _ => {
+                        // The 2xx is the only final response of a re-INVITE, a challenge after it is not answered
+                        if ack.is_none()
+                            && auth.handle_response(
+                                &mut authenticator,
+                                &transaction.request().msg,
+                                &response,
+                            )?
+                        {
+                            continue 'authorize;
+                        }
+
+                        return Err(SessionRefreshError::UnexpectedStatus(response.line.code));
+                    }
                 }
-                _ => return Err(SessionRefreshError::UnexpectedStatus(response.line.code)),
             }
-        }
 
-        Ok(())
+            return Ok(());
+        }
     }
 
     pub async fn handle_reinvite_success(

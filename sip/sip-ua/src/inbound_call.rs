@@ -1,7 +1,9 @@
+use crate::auth::{AuthError, AuthenticatorError, SharedAuthenticator};
 use crate::{Call, MediaBackend, media_backend::CONTENT_TYPE_SDP};
 use crate::{dialog::Dialog, invite::acceptor::InviteAcceptor};
 use bytesstr::BytesStr;
 use sdp_types::{ParseSessionDescriptionError, SessionDescription};
+use sip_auth::ClientAuthenticator;
 use sip_core::{Endpoint, IncomingRequest};
 use sip_types::CodeKind;
 use sip_types::{
@@ -101,6 +103,17 @@ impl InboundCall<NoMedia> {
 }
 
 impl<M> InboundCall<M> {
+    /// Set the authenticator of the requests sent inside the call's dialog
+    pub fn with_authenticator<A>(mut self, authenticator: A) -> Self
+    where
+        A: ClientAuthenticator + Send + 'static,
+        A::Error: Send + Sync + 'static,
+    {
+        self.acceptor
+            .set_authenticator(SharedAuthenticator::new(authenticator));
+        self
+    }
+
     /// Send a 100 TRYING response
     pub async fn respond_provisional(
         &mut self,
@@ -144,6 +157,10 @@ impl<M> InboundCall<M> {
 pub enum AcceptCallError<M> {
     #[error(transparent)]
     Core(#[from] sip_core::Error),
+    #[error("Authentication of BYE request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of BYE request was rejected too often")]
+    TooManyRejections,
     #[error("Media backend failed SDP negotiation")]
     Media(#[source] M),
     #[error("Missing SDP in ACK")]
@@ -154,6 +171,16 @@ pub enum AcceptCallError<M> {
     InvalidSdp(#[source] ParseSessionDescriptionError),
     #[error("Call was canceled by the peer")]
     Cancelled,
+}
+
+impl<M> From<AuthError<AuthenticatorError>> for AcceptCallError<M> {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 impl<M> From<crate::invite::acceptor::Error> for AcceptCallError<M> {

@@ -1,6 +1,7 @@
 use super::session::InviteSession;
 use super::timer::{AcceptorTimerConfig, SessionTimer};
 use super::{AwaitedAck, AwaitedPrack, Inner, InviteLayer};
+use crate::auth::SharedAuthenticator;
 use crate::dialog::{Dialog, UsageGuard, register_usage};
 use crate::invite::session::Role;
 use crate::invite::{InviteSessionState, InviteUsage};
@@ -39,6 +40,9 @@ pub struct InviteAcceptor {
 
     /// Configuration for `timer` extension
     timer_config: AcceptorTimerConfig,
+
+    /// Authenticator of the requests sent inside the dialog
+    authenticator: SharedAuthenticator,
 }
 
 impl Drop for InviteAcceptor {
@@ -66,6 +70,7 @@ impl InviteAcceptor {
         );
 
         let endpoint = dialog.endpoint.clone();
+        let authenticator = dialog.authenticator.clone();
 
         let supported = invite
             .headers
@@ -118,20 +123,26 @@ impl InviteAcceptor {
             .lock()
             .insert(cancellable_key.clone(), inner.clone());
 
-        Self {
+        InviteAcceptor {
             endpoint,
             inner,
-            usage_guard: Some(usage_guard),
             cancellable_key,
             cancelled_notify,
             cancelled: false,
+            usage_guard: Some(usage_guard),
             timer_config: AcceptorTimerConfig::default(),
+            authenticator,
         }
     }
 
     /// Configure the `timer` extension
     pub fn timer_config(&mut self) -> &mut AcceptorTimerConfig {
         &mut self.timer_config
+    }
+
+    /// Set the authenticator of the requests sent inside the dialog
+    pub fn set_authenticator(&mut self, authenticator: SharedAuthenticator) {
+        self.authenticator = authenticator;
     }
 
     /// Returns when the incoming INVITE has been cancelled using a CANCEL or BYE request.
@@ -254,7 +265,7 @@ impl InviteAcceptor {
         let (evt_sink, events) = mpsc::channel(4);
         let res = state.set_established(evt_sink);
 
-        if let Some((dialog, transaction, invite)) = res {
+        if let Some((mut dialog, transaction, invite)) = res {
             // We are going to respond with a successful response soon, register the cseq of
             // the initial invite invite `awaited_ack` where it will be used to match the
             // incoming ACK request to this transaction.
@@ -280,6 +291,8 @@ impl InviteAcceptor {
             let mut target_tp_info = dialog.target_tp_info.lock().await;
             target_tp_info.transport = Some((ack.tp_info.transport.clone(), ack.tp_info.source));
             drop(target_tp_info);
+
+            dialog.authenticator = self.authenticator.clone();
 
             let session = InviteSession::new(
                 self.endpoint.clone(),

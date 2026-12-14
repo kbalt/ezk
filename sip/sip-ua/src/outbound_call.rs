@@ -1,3 +1,4 @@
+use crate::auth::{AuthError, AuthenticatorError, RequestAuth, SharedAuthenticator};
 use crate::invite::{
     create_ack,
     initiator::{Early, EarlyResponse, InviteInitiator, Response},
@@ -9,7 +10,7 @@ use sdp_types::SessionDescription;
 use sip_auth::ClientAuthenticator;
 use sip_core::{Endpoint, Request, transaction::TsxResponse};
 use sip_types::{
-    Headers, StatusCode,
+    Headers,
     header::typed::{Contact, ContentType},
     msg::StatusLine,
     uri::{NameAddr, SipUri},
@@ -18,15 +19,27 @@ use std::{future::poll_fn, mem::take, task::Poll};
 
 /// Any errors that might be encountered while making the initial call's INVITE request
 #[derive(Debug, thiserror::Error)]
-pub enum MakeCallError<M, A> {
+pub enum MakeCallError<M> {
     #[error(transparent)]
     Core(#[from] sip_core::Error),
     #[error("Authentication of INVITE request failed")]
-    Auth(#[source] A),
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of INVITE request was rejected too often")]
+    TooManyRejections,
     #[error(transparent)]
     Media(M),
     #[error("Got response with unexpected status {0:?}")]
     Failed(StatusLine),
+}
+
+impl<M> From<AuthError<AuthenticatorError>> for MakeCallError<M> {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 /// Any errors that might be encountered while processing the call's INVITE responses
@@ -34,12 +47,26 @@ pub enum MakeCallError<M, A> {
 pub enum MakeCallCompletionError<M> {
     #[error(transparent)]
     Core(#[from] sip_core::Error),
+    #[error("Authentication of BYE request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of BYE request was rejected too often")]
+    TooManyRejections,
     #[error("Got response with unexpected status {0:?}")]
     Failed(StatusLine),
     #[error(transparent)]
     Media(M),
     #[error("Missing SDP in response")]
     MissingSdpInResponse,
+}
+
+impl<M> From<AuthError<AuthenticatorError>> for MakeCallCompletionError<M> {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 /// In-progress outbound call which can still be canceled.
@@ -64,15 +91,22 @@ impl<M: MediaBackend> OutboundCall<M> {
     /// Create an [`OutboundCall`], sending an INVITE request to the target uri
     ///
     /// Waits for any (non 100 Trying) response before returning
-    pub async fn make<A: ClientAuthenticator>(
+    pub async fn make<A>(
         endpoint: Endpoint,
-        mut authenticator: A,
+        authenticator: A,
         id: NameAddr,
         contact: Contact,
         target: SipUri,
         mut media: M,
-    ) -> Result<Self, MakeCallError<M::Error, A::Error>> {
+    ) -> Result<Self, MakeCallError<M::Error>>
+    where
+        A: ClientAuthenticator + Send + 'static,
+        A::Error: Send + Sync + 'static,
+    {
+        let mut authenticator = SharedAuthenticator::new(authenticator);
+
         let mut initiator = InviteInitiator::new(endpoint.clone(), id, contact, target);
+        initiator.set_authenticator(authenticator.clone());
 
         // Only create a SDP offer if the sdp-session has media set by the user
         let sdp_offer = if media.has_media() {
@@ -86,6 +120,8 @@ impl<M: MediaBackend> OutboundCall<M> {
             None
         };
 
+        let mut auth = RequestAuth::default();
+
         'authorize: loop {
             let mut invite = initiator.create_invite();
 
@@ -93,11 +129,7 @@ impl<M: MediaBackend> OutboundCall<M> {
                 attach_sdp(&mut invite, offer_sdp);
             }
 
-            authenticator.authorize_request(sip_auth::RequestPartsMut {
-                line: &invite.line,
-                headers: &mut invite.headers,
-                body: &invite.body,
-            });
+            auth.authorize(&mut authenticator, &mut invite);
 
             initiator.send_invite(invite).await?;
 
@@ -107,30 +139,18 @@ impl<M: MediaBackend> OutboundCall<M> {
                         // TODO: return OutboundCall here already so the call can be cancelled?
                     }
                     Response::Failure(tsx_response) => {
-                        // Authorize requests if possible
-                        if !is_authentication_challenge(tsx_response.line.code) {
-                            return Err(MakeCallError::Failed(tsx_response.line));
-                        }
-
                         let transaction = initiator
                             .transaction()
                             .expect("initiator isn't finished yet");
-                        let invite = transaction.request();
 
-                        authenticator
-                            .handle_rejection(
-                                sip_auth::RequestParts {
-                                    line: &invite.msg.line,
-                                    headers: &invite.msg.headers,
-                                    body: &invite.msg.body,
-                                },
-                                sip_auth::ResponseParts {
-                                    line: &tsx_response.line,
-                                    headers: &tsx_response.headers,
-                                    body: &tsx_response.body,
-                                },
-                            )
-                            .map_err(MakeCallError::Auth)?;
+                        // Authorize requests if possible
+                        if !auth.handle_response(
+                            &mut authenticator,
+                            &transaction.request().msg,
+                            &tsx_response,
+                        )? {
+                            return Err(MakeCallError::Failed(tsx_response.line));
+                        }
 
                         continue 'authorize;
                     }
@@ -177,7 +197,7 @@ impl<M: MediaBackend> OutboundCall<M> {
     ///
     /// If the call is already set up, but has not received a provisional response,
     /// the existing session will be terminated with a BYE request.
-    pub async fn cancel(mut self) -> Result<(), sip_core::Error> {
+    pub async fn cancel(mut self) -> Result<(), AuthError<AuthenticatorError>> {
         if let Some(mut completed) = self.unacknowledged.take() {
             completed.session.terminate().await?;
             return Ok(());
@@ -311,7 +331,7 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
     }
 
     /// Terminate the completed call
-    pub async fn terminate(mut self) -> Result<(), sip_core::Error> {
+    pub async fn terminate(mut self) -> Result<(), AuthError<AuthenticatorError>> {
         self.session.terminate().await?;
         Ok(())
     }
@@ -333,8 +353,16 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
             return Err(MakeCallCompletionError::MissingSdpInResponse);
         };
 
+        let invite = &self
+            .initiator
+            .transaction()
+            .expect("initiator isn't finished yet")
+            .request()
+            .msg;
+
         let mut pending_ack = create_ack(
             &self.session.dialog,
+            invite,
             self.final_response.base_headers.cseq.cseq,
         )
         .await?;
@@ -399,25 +427,4 @@ fn extract_sdp(tsx_response: &TsxResponse) -> Option<SessionDescription> {
     }
 
     None
-}
-
-fn is_authentication_challenge(code: StatusCode) -> bool {
-    matches!(
-        code,
-        StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_authentication_challenges() {
-        assert!(is_authentication_challenge(StatusCode::UNAUTHORIZED));
-        assert!(is_authentication_challenge(
-            StatusCode::PROXY_AUTHENTICATION_REQUIRED
-        ));
-        assert!(!is_authentication_challenge(StatusCode::FORBIDDEN));
-    }
 }

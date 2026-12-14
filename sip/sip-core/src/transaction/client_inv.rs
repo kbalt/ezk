@@ -213,6 +213,12 @@ fn create_ack(
         method: Method::ACK,
     });
 
+    for name in [Name::AUTHORIZATION, Name::PROXY_AUTHORIZATION] {
+        if request.msg.headers.contains(&name) {
+            request.msg.headers.clone_into(&mut headers, name)?;
+        }
+    }
+
     Ok(OutgoingRequest {
         msg: Request {
             line: RequestLine {
@@ -229,3 +235,4 @@ fn create_ack(
         },
     })
 }
+

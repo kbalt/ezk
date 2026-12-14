@@ -1,6 +1,7 @@
 //! Regression coverage for answering incoming BYEs.
 
 use ezk_sip_ua::{
+    auth::{AuthError, AuthenticatorError},
     dialog::{Dialog, DialogLayer},
     invite::{
         InviteLayer, create_ack,
@@ -63,7 +64,7 @@ async fn answers_crossed_bye_before_local_bye_completes() -> TestResult {
                 .create_server_tsx(&mut local_bye)
                 .respond(response)
                 .await?;
-            Ok::<_, sip_core::Error>(())
+            Ok::<_, AuthError<AuthenticatorError>>(())
         };
 
         // Poll both sides together so a failure on one side cancels the other.
@@ -102,7 +103,8 @@ async fn crossed_bye_after_terminate(keep_dialog: bool) -> TestResult<StatusCode
             peer.endpoint
                 .create_server_tsx(&mut bye)
                 .respond(response)
-                .await
+                .await?;
+            Ok::<_, AuthError<AuthenticatorError>>(())
         };
         let (response, ()) = tokio::try_join!(session.terminate(), peer_side)?;
         assert_eq!(response.line.code, StatusCode::OK);
@@ -200,7 +202,12 @@ async fn establish_call() -> TestResult<(InviteSession, Peer)> {
                 other => panic!("unexpected INVITE response: {other:?}"),
             }
         };
-        let mut ack = create_ack(&session.dialog, response.base_headers.cseq.cseq).await?;
+        let invite = &initiator
+            .transaction()
+            .expect("INVITE was sent")
+            .request()
+            .msg;
+        let mut ack = create_ack(&session.dialog, invite, response.base_headers.cseq.cseq).await?;
         local.send_outgoing_request(&mut ack).await?;
         Ok::<_, sip_core::Error>(session)
     };

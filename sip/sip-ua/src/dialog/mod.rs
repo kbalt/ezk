@@ -1,6 +1,9 @@
 use self::layer::DialogEntry;
+use crate::auth::{AuthError, AuthenticatorError, RequestAuth, SharedAuthenticator};
 use crate::util::{random_sequence_number, random_string};
 use bytesstr::BytesStr;
+use sip_auth::NoopAuthenticator;
+use sip_core::transaction::TsxResponse;
 use sip_core::transport::{OutgoingResponse, TargetTransportInfo};
 use sip_core::{Endpoint, IncomingRequest, Request, Result};
 use sip_types::header::HeaderError;
@@ -54,6 +57,9 @@ pub struct Dialog {
 
     /// Target of the dialog peer
     pub target_tp_info: Mutex<TargetTransportInfo>,
+
+    /// Authenticator of the requests sent inside the dialog
+    pub authenticator: SharedAuthenticator,
 }
 
 impl Dialog {
@@ -84,6 +90,7 @@ impl Dialog {
             // TODO check how this works exactly
             secure: request.line.uri.sips,
             target_tp_info: Default::default(),
+            authenticator: SharedAuthenticator::new(NoopAuthenticator),
         };
 
         dialog.local_fromto.tag = Some(random_string());
@@ -142,6 +149,35 @@ impl Dialog {
         request
     }
 
+    /// Send a non-INVITE request and return its final response, rejections are answered using the dialog's authenticator
+    pub async fn send_request(
+        &self,
+        mut create_request: impl FnMut() -> Request,
+    ) -> Result<TsxResponse, AuthError<AuthenticatorError>> {
+        let mut authenticator = self.authenticator.clone();
+        let mut auth = RequestAuth::default();
+
+        loop {
+            let mut transaction = {
+                let mut target_tp_info = self.target_tp_info.lock().await;
+
+                let mut request = create_request();
+
+                auth.authorize(&mut authenticator, &mut request);
+
+                self.endpoint
+                    .send_request(request, &mut target_tp_info)
+                    .await?
+            };
+
+            let response = transaction.receive_final().await?;
+
+            if !auth.handle_response(&mut authenticator, &transaction.request().msg, &response)? {
+                return Ok(response);
+            }
+        }
+    }
+
     pub fn create_response(
         &self,
         request: &IncomingRequest,
@@ -196,6 +232,7 @@ impl Drop for Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sip_auth::NoopAuthenticator;
     use sip_types::uri::{NameAddr, SipUri};
 
     fn test_dialog() -> Dialog {
@@ -217,6 +254,7 @@ mod tests {
             route_set: Vec::new(),
             secure: false,
             target_tp_info: Mutex::new(TargetTransportInfo::default()),
+            authenticator: SharedAuthenticator::new(NoopAuthenticator),
         }
     }
 

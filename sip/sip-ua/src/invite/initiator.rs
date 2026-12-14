@@ -5,6 +5,7 @@ use super::prack::get_rseq;
 use super::session::{InviteSession, Role};
 use super::timer::InitiatorTimerConfig;
 use super::{Inner, InviteSessionState, InviteUsage};
+use crate::auth::{AuthError, AuthenticatorError, SharedAuthenticator};
 use crate::dialog::{ClientDialogBuilder, Dialog};
 use bytesstr::BytesStr;
 use parking_lot as pl;
@@ -78,6 +79,11 @@ impl InviteInitiator {
         }
     }
 
+    /// Set the authenticator of the requests sent inside the dialogs created by this initiator
+    pub fn set_authenticator(&mut self, authenticator: SharedAuthenticator) {
+        self.dialog_builder.authenticator = authenticator;
+    }
+
     pub fn create_invite(&mut self) -> Request {
         let mut request = self.dialog_builder.create_request(Method::INVITE, None);
 
@@ -105,13 +111,18 @@ impl InviteInitiator {
         Ok(())
     }
 
-    pub async fn cancel(mut self) -> Result<(), sip_core::Error> {
+    pub async fn cancel(mut self) -> Result<(), AuthError<AuthenticatorError>> {
         let transaction = self
             .transaction
             .as_mut()
             .expect("must send invite before calling cancel");
 
-        let invite_cseq = transaction.request().msg.headers.get_named::<CSeq>()?;
+        let invite_cseq = transaction
+            .request()
+            .msg
+            .headers
+            .get_named::<CSeq>()
+            .map_err(Error::from)?;
 
         let request = self
             .dialog_builder

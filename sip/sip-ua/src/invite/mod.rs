@@ -6,9 +6,11 @@ use session::UsageEvent;
 use sip_core::transaction::consts::{T1, T2};
 use sip_core::transaction::{Accepted, ServerInvTsx, TsxKey};
 use sip_core::transport::OutgoingRequest;
-use sip_core::{Endpoint, EndpointBuilder, Error, IncomingRequest, Layer, MayTake, Result};
+use sip_core::{
+    Endpoint, EndpointBuilder, Error, IncomingRequest, Layer, MayTake, Request, Result,
+};
 use sip_types::header::typed::CSeq;
-use sip_types::{Method, StatusCode};
+use sip_types::{Method, Name, StatusCode};
 use std::collections::HashMap;
 use std::mem::replace;
 use std::sync::Arc;
@@ -344,12 +346,24 @@ impl InviteUsage {
     }
 }
 
-pub async fn create_ack(dialog: &Dialog, cseq_num: u32) -> Result<OutgoingRequest> {
+/// Create the ACK of a 2xx response to `invite`
+pub async fn create_ack(
+    dialog: &Dialog,
+    invite: &Request,
+    cseq_num: u32,
+) -> Result<OutgoingRequest> {
     let mut ack = dialog.create_request(Method::ACK, None);
 
     // Set CSeq
     ack.headers
         .edit_named(|cseq: &mut CSeq| cseq.cseq = cseq_num)?;
+
+    // https://www.rfc-editor.org/rfc/rfc3261.html#section-13.2.2.4
+    for name in [Name::AUTHORIZATION, Name::PROXY_AUTHORIZATION] {
+        if invite.headers.contains(&name) {
+            invite.headers.clone_into(&mut ack.headers, name)?;
+        }
+    }
 
     let mut target_tp_info = dialog.target_tp_info.lock().await;
 

@@ -1,3 +1,4 @@
+use crate::auth::{AuthError, AuthenticatorError};
 use crate::invite::session::{
     InviteSession, InviteSessionEvent, ReInviteReceived, SessionRefreshError,
 };
@@ -24,10 +25,24 @@ use tokio::select;
 pub enum CallError<M> {
     #[error(transparent)]
     Core(#[from] sip_core::Error),
+    #[error("Authentication of BYE request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of BYE request was rejected too often")]
+    TooManyRejections,
     #[error("Failed to refresh the INVITE session")]
     RefreshFailed(#[from] SessionRefreshError),
     #[error(transparent)]
     Media(M),
+}
+
+impl<M> From<AuthError<AuthenticatorError>> for CallError<M> {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,8 +51,22 @@ pub enum ReferError {
     AlreadyInProgress,
     #[error("REFER request failed with error: {0}")]
     RequestFailed(#[from] sip_core::Error),
+    #[error("Authentication of REFER request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of REFER request was rejected too often")]
+    TooManyRejections,
     #[error("REFER request got non-success status code: {0:?}")]
     Unsuccessful(StatusCode),
+}
+
+impl From<AuthError<AuthenticatorError>> for ReferError {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::RequestFailed(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 /// An established Call with a successfully negotiated SDP media session
@@ -273,24 +302,18 @@ impl<M: MediaBackend> Call<M> {
             return Err(ReferError::AlreadyInProgress);
         }
 
-        let invite_session = self.invite_session.as_mut().unwrap();
+        let dialog = &self.invite_session.as_ref().unwrap().dialog;
 
-        let mut refer = invite_session.dialog.create_request(Method::REFER, None);
-        refer.headers.insert_named(&ReferTo {
-            uri,
-            params: Params::default(),
-        });
-
-        let mut target = invite_session.dialog.target_tp_info.lock().await;
-
-        let mut refer_tsx = invite_session
-            .endpoint
-            .send_request(refer, &mut target)
+        let response = dialog
+            .send_request(|| {
+                let mut refer = dialog.create_request(Method::REFER, None);
+                refer.headers.insert_named(&ReferTo {
+                    uri: uri.clone(),
+                    params: Params::default(),
+                });
+                refer
+            })
             .await?;
-
-        drop(target);
-
-        let response = refer_tsx.receive_final().await?;
 
         if response.line.code.kind() != CodeKind::Success {
             return Err(ReferError::Unsuccessful(response.line.code));
@@ -303,7 +326,7 @@ impl<M: MediaBackend> Call<M> {
     }
 
     /// Terminate the call
-    pub async fn terminate(mut self) -> Result<(), sip_core::Error> {
+    pub async fn terminate(mut self) -> Result<(), AuthError<AuthenticatorError>> {
         self.terminated = true;
         self.invite_session.as_mut().unwrap().terminate().await?;
         Ok(())

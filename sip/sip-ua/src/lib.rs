@@ -9,10 +9,11 @@
 //! - [`OutboundCall`] An attempt to create a `Call`
 //! - [`InboundCall`] An incoming INVITE session which can be accepted or declined
 //!
-//! The modules [`dialog`], [`invite`], [`register`] and [`util`] contain implementation details used inside the top
-//! level abstractions and can be used for more specialized use cases.
+//! The modules [`auth`], [`dialog`], [`invite`], [`register`] and [`util`] contain implementation details used inside
+//! the top level abstractions and can be used for more specialized use cases.
 //!
 
+pub mod auth;
 pub mod dialog;
 pub mod invite;
 pub mod register;

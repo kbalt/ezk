@@ -1,7 +1,9 @@
 use super::{Dialog, DialogLayer};
+use crate::auth::SharedAuthenticator;
 use crate::dialog::layer::DialogEntry;
 use crate::util::{random_sequence_number, random_string};
 use bytes::Bytes;
+use sip_auth::NoopAuthenticator;
 use sip_core::transaction::TsxResponse;
 use sip_core::transport::TargetTransportInfo;
 use sip_core::{Endpoint, Request};
@@ -23,6 +25,7 @@ pub struct ClientDialogBuilder {
     pub target: SipUri,
     pub secure: bool,
     pub target_tp_info: TargetTransportInfo,
+    pub authenticator: SharedAuthenticator,
 }
 
 impl ClientDialogBuilder {
@@ -42,6 +45,7 @@ impl ClientDialogBuilder {
             secure: target.sips,
             target,
             target_tp_info: TargetTransportInfo::default(),
+            authenticator: SharedAuthenticator::new(NoopAuthenticator),
         }
     }
 
@@ -93,6 +97,7 @@ impl ClientDialogBuilder {
             route_set: client_route_set(&response.headers),
             secure: self.secure,
             target_tp_info: Mutex::new(self.target_tp_info.clone()),
+            authenticator: self.authenticator.clone(),
         };
 
         let entry = DialogEntry::new(None);

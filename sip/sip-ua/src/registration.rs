@@ -1,9 +1,10 @@
+use crate::auth::{self, AuthError};
 use crate::register::Registration as RegistrationProto;
 use crate::{
     MediaBackend,
     outbound_call::{MakeCallError, OutboundCall},
 };
-use sip_auth::{ClientAuthenticator, RequestParts, RequestPartsMut, ResponseParts};
+use sip_auth::ClientAuthenticator;
 use sip_core::{
     Endpoint,
     transport::{TargetTransportInfo, TransportState},
@@ -23,8 +24,20 @@ pub enum RegisterError<A> {
     Core(#[from] sip_core::Error),
     #[error("Authentication of REGISTER request failed")]
     Auth(#[source] A),
+    #[error("Authentication of REGISTER request was rejected too often")]
+    TooManyRejections,
     #[error("Got response to REGISTER with unexpected status code {0:?}")]
     Failed(StatusCode),
+}
+
+impl<A> From<AuthError<A>> for RegisterError<A> {
+    fn from(error: AuthError<A>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 /// Configuration used to bind an account to a SIP registrar
@@ -185,12 +198,17 @@ impl Registration {
     }
 
     /// Make a call to the user on the registrar this `Registration` is bound to
-    pub async fn make_call<A: ClientAuthenticator, M: MediaBackend>(
+    pub async fn make_call<A, M>(
         &self,
         target: String,
         authenticator: A,
         media: M,
-    ) -> Result<OutboundCall<M>, MakeCallError<M::Error, A::Error>> {
+    ) -> Result<OutboundCall<M>, MakeCallError<M::Error>>
+    where
+        A: ClientAuthenticator + Send + 'static,
+        A::Error: Send + Sync + 'static,
+        M: MediaBackend,
+    {
         let target = if let Ok(target) = target.parse() {
             target
         } else {
@@ -201,12 +219,17 @@ impl Registration {
     }
 
     /// Make a call to the specified target uri using this registrations local user identity
-    pub async fn make_call_to_uri<A: ClientAuthenticator, M: MediaBackend>(
+    pub async fn make_call_to_uri<A, M>(
         &self,
         target: SipUri,
         authenticator: A,
         media: M,
-    ) -> Result<OutboundCall<M>, MakeCallError<M::Error, A::Error>> {
+    ) -> Result<OutboundCall<M>, MakeCallError<M::Error>>
+    where
+        A: ClientAuthenticator + Send + 'static,
+        A::Error: Send + Sync + 'static,
+        M: MediaBackend,
+    {
         OutboundCall::make(
             self.endpoint.clone(),
             authenticator,
@@ -351,19 +374,12 @@ async fn register<A: ClientAuthenticator>(
     remove_binding: bool,
 ) -> Result<(), RegisterError<A::Error>> {
     loop {
-        let mut request = registration.create_register(remove_binding);
-        request.headers.insert_named(endpoint.allowed());
-        authenticator.authorize_request(RequestPartsMut {
-            line: &request.line,
-            headers: &mut request.headers,
-            body: &request.body,
-        });
-
-        let mut transaction = endpoint
-            .send_request(request, target_transport_info)
-            .await?;
-
-        let response = transaction.receive_final().await?;
+        let response = auth::send_request(endpoint, target_transport_info, authenticator, || {
+            let mut request = registration.create_register(remove_binding);
+            request.headers.insert_named(endpoint.allowed());
+            request
+        })
+        .await?;
 
         let response_code = response.line.code;
 
@@ -374,23 +390,6 @@ async fn register<A: ClientAuthenticator>(
                 }
 
                 return Ok(());
-            }
-            401 | 407 => {
-                // wrap
-                authenticator
-                    .handle_rejection(
-                        RequestParts {
-                            line: &transaction.request().msg.line,
-                            headers: &transaction.request().msg.headers,
-                            body: &transaction.request().msg.body,
-                        },
-                        ResponseParts {
-                            line: &response.line,
-                            headers: &response.headers,
-                            body: &response.body,
-                        },
-                    )
-                    .map_err(RegisterError::Auth)?;
             }
             400..=499 if !remove_binding => {
                 if !registration.receive_error_response(response) {

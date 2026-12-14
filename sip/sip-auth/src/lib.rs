@@ -47,3 +47,24 @@ pub struct ResponseParts<'s> {
     pub headers: &'s Headers,
     pub body: &'s [u8],
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct NoopAuthenticator;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Request was rejected and no authenticator was set")]
+pub struct NoopAuthenticatorError;
+
+impl ClientAuthenticator for NoopAuthenticator {
+    type Error = NoopAuthenticatorError;
+
+    fn authorize_request(&mut self, _request: RequestPartsMut<'_>) {}
+
+    fn handle_rejection(
+        &mut self,
+        _rejected_request: RequestParts<'_>,
+        _reject_response: ResponseParts<'_>,
+    ) -> Result<(), Self::Error> {
+        Err(NoopAuthenticatorError)
+    }
+}

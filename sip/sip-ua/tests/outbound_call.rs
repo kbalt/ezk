@@ -277,8 +277,11 @@ async fn scenario(reject_retry: bool) {
             ),
         );
         if reject_retry {
-            match result {
-                Err(MakeCallError::Auth(DigestError::FailedToAuthenticate(failed))) => {
+            match &result {
+                Err(MakeCallError::Auth(err))
+                    if let Some(DigestError::FailedToAuthenticate(failed)) =
+                        err.0.downcast_ref() =>
+                {
                     assert!(
                         matches!(
                             failed.as_slice(),
