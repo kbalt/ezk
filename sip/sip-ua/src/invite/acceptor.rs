@@ -11,7 +11,7 @@ use parking_lot as pl;
 use sip_core::transaction::consts::T1;
 use sip_core::transport::OutgoingResponse;
 use sip_core::{Endpoint, IncomingRequest, Result};
-use sip_types::header::typed::{RSeq, Require, Supported};
+use sip_types::header::typed::{Contact, RSeq, Require, Supported};
 use sip_types::{Method, StatusCode};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -174,6 +174,16 @@ impl InviteAcceptor {
             dialog
                 .create_response(invite, code, reason)
                 .map_err(Error::Core)
+        } else {
+            Err(Error::RequestTerminated)
+        }
+    }
+
+    pub(crate) async fn local_contact(&self) -> Result<Contact, Error> {
+        let state = self.inner.state.lock().await;
+
+        if let InviteSessionState::UasProvisional { dialog, .. } = &*state {
+            Ok(dialog.local_contact.clone())
         } else {
             Err(Error::RequestTerminated)
         }

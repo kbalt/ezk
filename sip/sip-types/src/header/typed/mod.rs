@@ -21,6 +21,7 @@ mod routing;
 mod subscription_state;
 mod timer;
 mod via;
+mod warning;
 
 pub use accept::Accept;
 pub use allow::Allow;
@@ -43,3 +44,4 @@ pub use routing::Routing;
 pub use subscription_state::{EventReasonValue, SubStateValue, SubscriptionState};
 pub use timer::{MinSe, Refresher, SessionExpires};
 pub use via::Via;
+pub use warning::{WarnCode, Warning};

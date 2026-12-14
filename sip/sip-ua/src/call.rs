@@ -1,15 +1,16 @@
+use crate::MediaBackend;
 use crate::auth::{AuthError, AuthenticatorError};
 use crate::invite::session::{
     InviteSession, InviteSessionEvent, ReInviteReceived, SessionRefreshError,
 };
+use crate::media_backend::{CONTENT_TYPE_SDP, offer_failure};
 use crate::refer::ReferEvent;
 use crate::subscription::{EventSubscriptionReceiver, EventSubscriptionState};
-use crate::{MediaBackend, media_backend::CONTENT_TYPE_SDP};
 use bytes::Bytes;
 use bytesstr::BytesStr;
 use sdp_types::SessionDescription;
 use sip_core::IncomingRequest;
-use sip_types::header::typed::{Event, ReferTo, SubStateValue};
+use sip_types::header::typed::{Event, ReferTo, SubStateValue, Warning};
 use sip_types::uri::NameAddr;
 use sip_types::uri::params::Params;
 use sip_types::{CodeKind, Method, Name};
@@ -208,15 +209,16 @@ impl<M: MediaBackend> Call<M> {
 
         if invite_contains_sdp {
             let Some(sdp_offer) = parse_sdp_body(invite.body.clone()) else {
-                respond_failure(invite_session, event, StatusCode::BAD_REQUEST).await?;
+                respond_failure(invite_session, event, StatusCode::BAD_REQUEST, None).await?;
                 return Ok(());
             };
 
             let sdp_answer = match self.media.receive_sdp_offer(sdp_offer).await {
                 Ok(sdp_answer) => sdp_answer,
                 Err(e) => {
-                    respond_failure(invite_session, event, StatusCode::SERVER_INTERNAL_ERROR)
-                        .await?;
+                    let (code, warning) =
+                        offer_failure::<M>(&e, &invite_session.dialog.local_contact);
+                    respond_failure(invite_session, event, code, warning).await?;
                     return Err(CallError::Media(e));
                 }
             };
@@ -236,8 +238,13 @@ impl<M: MediaBackend> Call<M> {
             let sdp_offer = match self.media.create_sdp_offer().await {
                 Ok(sdp_answer) => sdp_answer,
                 Err(e) => {
-                    respond_failure(invite_session, event, StatusCode::SERVER_INTERNAL_ERROR)
-                        .await?;
+                    respond_failure(
+                        invite_session,
+                        event,
+                        StatusCode::SERVER_INTERNAL_ERROR,
+                        None,
+                    )
+                    .await?;
                     return Err(CallError::Media(e));
                 }
             };
@@ -346,10 +353,15 @@ async fn respond_failure(
     invite_session: &mut InviteSession,
     event: ReInviteReceived,
     code: StatusCode,
+    warning: Option<Warning>,
 ) -> Result<(), sip_core::Error> {
-    let response = invite_session
+    let mut response = invite_session
         .dialog
         .create_response(&event.invite, code, None)?;
+
+    if let Some(warning) = warning {
+        response.msg.headers.insert_named(&warning);
+    }
 
     event.transaction.respond_failure(response).await
 }

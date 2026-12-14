@@ -4,11 +4,12 @@ use rtc::{
     rtp_session::SendRtpPacket,
     rtp_transport::TransportConnectionState,
     sdp::{
-        Direction, MediaId, NegotiatedCodec, SdpError, SdpSession, SdpSessionEvent,
-        SessionDescription, TransportId,
+        Direction, MediaId, NegotiatedCodec, ResolveError, SdpError, SdpSession, SdpSessionEvent,
+        SessionDescription, TransportCreateError, TransportId,
     },
     tokio::TokioIoState,
 };
+use sip_types::header::typed::WarnCode;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -139,6 +140,29 @@ impl MediaBackend for RtcMediaBackend {
             .await?;
 
         Ok(self.sdp_session.create_sdp_answer(answer_state))
+    }
+
+    fn offer_refusal(error: &Self::Error) -> Option<WarnCode> {
+        let RtcMediaBackendError::Sdp(SdpError::CreateTransport(error)) = error else {
+            return None;
+        };
+
+        let code = match error {
+            TransportCreateError::FailedSdesSrtp(_)
+            | TransportCreateError::InvalidSetupAttribute
+            | TransportCreateError::MissingFingerprintAttribute => {
+                WarnCode::ATTRIBUTE_NOT_UNDERSTOOD
+            }
+            TransportCreateError::Resolve(ResolveError::MissingConnectionAttribute) => {
+                WarnCode::SESSION_DESCRIPTION_PARAMETER_NOT_UNDERSTOOD
+            }
+            TransportCreateError::Resolve(ResolveError::FqdnInConnectionAttribute) => {
+                WarnCode::INCOMPATIBLE_NETWORK_ADDRESS_FORMATS
+            }
+            TransportCreateError::UnknownTransportType => WarnCode::INCOMPATIBLE_TRANSPORT_PROTOCOL,
+        };
+
+        Some(code)
     }
 
     async fn run(&mut self) -> Result<Self::Event, Self::Error> {

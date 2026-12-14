@@ -1,5 +1,6 @@
 use crate::auth::{AuthError, AuthenticatorError, SharedAuthenticator};
-use crate::{Call, MediaBackend, media_backend::CONTENT_TYPE_SDP};
+use crate::media_backend::{CONTENT_TYPE_SDP, offer_failure};
+use crate::{Call, MediaBackend};
 use crate::{dialog::Dialog, invite::acceptor::InviteAcceptor};
 use bytesstr::BytesStr;
 use sdp_types::{ParseSessionDescriptionError, SessionDescription};
@@ -10,7 +11,7 @@ use sip_types::{
     StatusCode,
     header::{
         HeaderError,
-        typed::{Contact, ContentType},
+        typed::{Contact, ContentType, Warning},
     },
 };
 use std::str::Utf8Error;
@@ -203,7 +204,9 @@ impl<M: MediaBackend> InboundCall<M> {
             let sdp_response = match self.media.receive_sdp_offer(sdp_offer).await {
                 Ok(sdp_response) => sdp_response,
                 Err(e) => {
-                    Self::internal_error(self.acceptor).await?;
+                    let local_contact = self.acceptor.local_contact().await?;
+                    let (code, warning) = offer_failure::<M>(&e, &local_contact);
+                    Self::reject(self.acceptor, code, warning).await?;
                     return Err(AcceptCallError::Media(e));
                 }
             };
@@ -217,7 +220,7 @@ impl<M: MediaBackend> InboundCall<M> {
             let sdp_offer = match self.media.create_sdp_offer().await {
                 Ok(sdp_offer) => sdp_offer,
                 Err(e) => {
-                    Self::internal_error(self.acceptor).await?;
+                    Self::reject(self.acceptor, StatusCode::SERVER_INTERNAL_ERROR, None).await?;
                     return Err(AcceptCallError::Media(e));
                 }
             };
@@ -261,10 +264,18 @@ impl<M: MediaBackend> InboundCall<M> {
         Ok(Call::new(invite_session, self.media))
     }
 
-    async fn internal_error(acceptor: InviteAcceptor) -> Result<(), AcceptCallError<M::Error>> {
-        let response = acceptor
-            .create_response(StatusCode::SERVER_INTERNAL_ERROR, None)
-            .await?;
+    /// Respond to the INVITE with the failure `code` and `warning`
+    async fn reject(
+        acceptor: InviteAcceptor,
+        code: StatusCode,
+        warning: Option<Warning>,
+    ) -> Result<(), AcceptCallError<M::Error>> {
+        let mut response = acceptor.create_response(code, None).await?;
+
+        if let Some(warning) = warning {
+            response.msg.headers.insert_named(&warning);
+        }
+
         acceptor.respond_failure(response).await?;
         Ok(())
     }
