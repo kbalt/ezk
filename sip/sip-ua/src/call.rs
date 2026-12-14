@@ -79,8 +79,6 @@ pub struct Call<M: MediaBackend> {
     media: M,
 
     backlog: VecDeque<CallEvent<M>>,
-
-    terminated: bool,
 }
 
 /// Event returned by [`Call::run`]
@@ -106,7 +104,6 @@ impl<M: MediaBackend> Call<M> {
             refer_state: None,
             media,
             backlog: VecDeque::new(),
-            terminated: false,
         }
     }
 
@@ -167,12 +164,7 @@ impl<M: MediaBackend> Call<M> {
             InviteSessionEvent::ReInviteReceived(event) => {
                 self.handle_reinvite(event).await?;
             }
-            InviteSessionEvent::Bye(_) => {
-                self.terminated = true;
-                self.backlog.push_back(CallEvent::Terminated);
-            }
-            InviteSessionEvent::Terminated => {
-                self.terminated = true;
+            InviteSessionEvent::Bye(_) | InviteSessionEvent::Terminated => {
                 self.backlog.push_back(CallEvent::Terminated);
             }
         }
@@ -327,7 +319,6 @@ impl<M: MediaBackend> Call<M> {
 
     /// Terminate the call
     pub async fn terminate(mut self) -> Result<(), AuthError<AuthenticatorError>> {
-        self.terminated = true;
         self.invite_session.as_mut().unwrap().terminate().await?;
         Ok(())
     }
@@ -335,10 +326,6 @@ impl<M: MediaBackend> Call<M> {
 
 impl<M: MediaBackend> Drop for Call<M> {
     fn drop(&mut self) {
-        if self.terminated {
-            return;
-        }
-
         let Some(mut invite_session) = self.invite_session.take() else {
             return;
         };

@@ -1,5 +1,5 @@
-use super::Inner;
 use super::timer::SessionTimer;
+use super::{Inner, InviteSessionState};
 use crate::auth::{AuthError, AuthenticatorError, RequestAuth};
 use crate::dialog::{Dialog, UsageGuard};
 use crate::invite::AwaitedAck;
@@ -135,8 +135,16 @@ impl InviteSession {
         }
     }
 
-    pub async fn terminate(&mut self) -> Result<TsxResponse, AuthError<AuthenticatorError>> {
-        self.inner.state.lock().await.set_terminated();
+    /// Send a BYE and return its final response, `None` if the session was already terminated
+    pub async fn terminate(
+        &mut self,
+    ) -> Result<Option<TsxResponse>, AuthError<AuthenticatorError>> {
+        let state = self.inner.state.lock().await.set_terminated();
+
+        // https://www.rfc-editor.org/rfc/rfc3261.html#section-15.1.1
+        if !matches!(state, InviteSessionState::Established { .. }) {
+            return Ok(None);
+        }
 
         let response = self
             .dialog
@@ -149,7 +157,7 @@ impl InviteSession {
             self.linger_after_bye();
         }
 
-        Ok(response)
+        Ok(Some(response))
     }
 
     /// Keep the dialog and INVITE usage alive after our BYE transaction completed.

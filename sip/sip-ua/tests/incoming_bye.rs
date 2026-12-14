@@ -40,6 +40,21 @@ async fn answers_remote_bye_before_application_polls_events() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn terminate_after_the_remote_bye_sends_no_bye() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) = establish_call().await?;
+
+        let response = peer.send_bye().await?;
+        assert_eq!(response.line.code, StatusCode::OK);
+
+        assert!(session.terminate().await?.is_none());
+        assert!(peer.requests.try_recv().is_err());
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn answers_crossed_bye_before_local_bye_completes() -> TestResult {
     timeout(Duration::from_secs(10), async {
         let (mut session, mut peer) = establish_call().await?;
@@ -69,7 +84,10 @@ async fn answers_crossed_bye_before_local_bye_completes() -> TestResult {
 
         // Poll both sides together so a failure on one side cancels the other.
         let (response, ()) = tokio::try_join!(session.terminate(), peer_side)?;
-        assert_eq!(response.line.code, StatusCode::OK);
+        assert_eq!(
+            response.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
         Ok(())
     })
     .await?
@@ -107,7 +125,10 @@ async fn crossed_bye_after_terminate(keep_dialog: bool) -> TestResult<StatusCode
             Ok::<_, AuthError<AuthenticatorError>>(())
         };
         let (response, ()) = tokio::try_join!(session.terminate(), peer_side)?;
-        assert_eq!(response.line.code, StatusCode::OK);
+        assert_eq!(
+            response.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
 
         let _dialog = keep_dialog.then(|| session.dialog.clone());
         drop(session);

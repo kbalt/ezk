@@ -54,7 +54,10 @@ async fn challenged_bye_is_sent_again_with_credentials() -> TestResult {
 
         let (result, peer_result) = tokio::join!(session.terminate(), peer_side);
         peer_result?;
-        assert_eq!(result?.line.code, StatusCode::OK);
+        assert_eq!(
+            result?.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
         Ok(())
     })
     .await?
@@ -357,7 +360,10 @@ async fn bye_of_an_accepted_call_is_sent_again_with_credentials() -> TestResult 
         };
 
         let (response, _peer_session) = tokio::try_join!(local_side, peer_side)?;
-        assert_eq!(response.line.code, StatusCode::OK);
+        assert_eq!(
+            response.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
         Ok(())
     })
     .await?
@@ -387,7 +393,10 @@ async fn bye_of_an_accepted_call_uses_the_authenticator_of_its_dialog() -> TestR
         };
 
         let (response, _peer_session) = tokio::try_join!(local_side, peer_side)?;
-        assert_eq!(response.line.code, StatusCode::OK);
+        assert_eq!(
+            response.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
         Ok(())
     })
     .await?
