@@ -231,28 +231,28 @@ impl<M: MediaBackend> InboundCall<M> {
                 .get_named::<ContentType>()
                 .is_ok_and(|content_type| content_type == CONTENT_TYPE_SDP);
 
-            if !ack_contains_sdp {
-                session.terminate().await?;
-                return Err(AcceptCallError::MissingSdp);
-            }
+            let sdp_answer = if ack_contains_sdp {
+                BytesStr::from_utf8_bytes(ack.body.clone())
+                    .map_err(AcceptCallError::<M::Error>::InvalidUtf8Body)
+                    .and_then(|utf8_body| {
+                        SessionDescription::parse(&utf8_body).map_err(AcceptCallError::InvalidSdp)
+                    })
+            } else {
+                Err(AcceptCallError::MissingSdp)
+            };
 
-            let sdp_answer = BytesStr::from_utf8_bytes(ack.body.clone())
-                .map_err(AcceptCallError::<M::Error>::InvalidUtf8Body)
-                .and_then(|utf8_body| {
-                    SessionDescription::parse(&utf8_body).map_err(AcceptCallError::InvalidSdp)
-                });
+            let result = match sdp_answer {
+                Ok(sdp_answer) => self
+                    .media
+                    .receive_sdp_answer(sdp_answer)
+                    .await
+                    .map_err(AcceptCallError::Media),
+                Err(e) => Err(e),
+            };
 
-            match sdp_answer {
-                Ok(sdp_answer) => {
-                    self.media
-                        .receive_sdp_answer(sdp_answer)
-                        .await
-                        .map_err(AcceptCallError::Media)?;
-                }
-                Err(e) => {
-                    let _ = session.terminate().await;
-                    return Err(e);
-                }
+            if let Err(e) = result {
+                let _ = session.terminate().await;
+                return Err(e);
             }
 
             session

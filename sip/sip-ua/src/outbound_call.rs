@@ -5,7 +5,10 @@ use crate::invite::{
 };
 use crate::{MediaBackend, call::Call, media_backend::CONTENT_TYPE_SDP};
 use bytesstr::BytesStr;
-use sdp_types::SessionDescription;
+use sdp_types::{
+    Connection, Direction, IceOptions, MediaDescription, Origin, SessionDescription, TaggedAddress,
+    Time,
+};
 use sip_auth::ClientAuthenticator;
 use sip_core::{Endpoint, Request, transaction::TsxResponse};
 use sip_types::{
@@ -14,7 +17,12 @@ use sip_types::{
     msg::StatusLine,
     uri::{NameAddr, SipUri},
 };
-use std::{future::poll_fn, mem::take, task::Poll};
+use std::{
+    future::poll_fn,
+    mem::take,
+    net::{Ipv4Addr, Ipv6Addr},
+    task::Poll,
+};
 
 /// Any errors that might be encountered while making the initial call's INVITE request
 #[derive(Debug, thiserror::Error)]
@@ -352,44 +360,121 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
     pub async fn finish(mut self) -> Result<Call<M>, MakeCallCompletionError<M::Error>> {
         self.earlies.clear();
 
-        let remote_sdp = self.early_sdp.or_else(|| extract_sdp(&self.final_response));
+        let remote_sdp = self
+            .early_sdp
+            .take()
+            .or_else(|| extract_sdp(&self.final_response));
 
-        let remote_sdp = if let Some(remote_sdp) = remote_sdp {
-            remote_sdp
-        } else {
-            let ack = self.initiator.create_ack(&self.session).await?;
-            self.initiator.acknowledge(&self.session, ack).await?;
-
-            tokio::spawn(self.initiator.terminate_remaining_sessions());
-
-            self.session.terminate().await?;
+        let Some(remote_sdp) = remote_sdp else {
+            self.abandon(None).await;
             return Err(MakeCallCompletionError::MissingSdpInResponse);
         };
 
-        let mut pending_ack = self.initiator.create_ack(&self.session).await?;
+        let sdp_answer = if self.sent_sdp_offer {
+            if let Err(e) = self.media.receive_sdp_answer(remote_sdp).await {
+                self.abandon(None).await;
+                return Err(MakeCallCompletionError::Media(e));
+            }
 
-        if self.sent_sdp_offer {
-            self.media
-                .receive_sdp_answer(remote_sdp)
-                .await
-                .map_err(MakeCallCompletionError::Media)?;
+            None
         } else {
-            let sdp_answer = self
-                .media
-                .receive_sdp_offer(remote_sdp)
-                .await
-                .map_err(MakeCallCompletionError::Media)?;
+            match self.media.receive_sdp_offer(remote_sdp.clone()).await {
+                Ok(sdp_answer) => Some(sdp_answer),
+                Err(e) => {
+                    // https://www.rfc-editor.org/rfc/rfc3261.html#section-13.2.2.4
+                    self.abandon(Some(create_rejecting_sdp_answer(&remote_sdp)))
+                        .await;
+                    return Err(MakeCallCompletionError::Media(e));
+                }
+            }
+        };
 
-            attach_sdp(&mut pending_ack.msg, &sdp_answer);
+        let mut ack = self.initiator.create_ack(&self.session).await?;
+
+        if let Some(sdp_answer) = &sdp_answer {
+            attach_sdp(&mut ack.msg, sdp_answer);
         }
 
-        self.initiator
-            .acknowledge(&self.session, pending_ack)
-            .await?;
+        self.initiator.acknowledge(&self.session, ack).await?;
 
         tokio::spawn(self.initiator.terminate_remaining_sessions());
 
         Ok(Call::new(self.session, self.media))
+    }
+
+    /// Acknowledge the session with `sdp_answer` and terminate it and every further session of the INVITE, ignoring failures
+    async fn abandon(mut self, sdp_answer: Option<SessionDescription>) {
+        let acknowledged = match self.initiator.create_ack(&self.session).await {
+            Ok(mut ack) => {
+                if let Some(sdp_answer) = &sdp_answer {
+                    attach_sdp(&mut ack.msg, sdp_answer);
+                }
+
+                self.initiator.acknowledge(&self.session, ack).await.is_ok()
+            }
+            Err(_) => false,
+        };
+
+        tokio::spawn(self.initiator.terminate_remaining_sessions());
+
+        if acknowledged {
+            let _ = self.session.terminate().await;
+        }
+    }
+}
+
+/// Answer to `offer` which rejects all of its media
+fn create_rejecting_sdp_answer(offer: &SessionDescription) -> SessionDescription {
+    // https://www.rfc-editor.org/rfc/rfc3264.html#section-6
+    let address = match offer.origin.address {
+        TaggedAddress::IP6(_) | TaggedAddress::IP6FQDN(_) => {
+            TaggedAddress::IP6(Ipv6Addr::UNSPECIFIED)
+        }
+        TaggedAddress::IP4(_) | TaggedAddress::IP4FQDN(_) => {
+            TaggedAddress::IP4(Ipv4Addr::UNSPECIFIED)
+        }
+    };
+
+    let media_descriptions = offer
+        .media_descriptions
+        .iter()
+        .map(|offered| {
+            let mut rejected = MediaDescription::rejected(offered.media.media_type);
+            rejected.media = offered.media.clone();
+            rejected.media.port = 0;
+            rejected.mid.clone_from(&offered.mid);
+            rejected
+        })
+        .collect();
+
+    SessionDescription {
+        origin: Origin {
+            username: "-".into(),
+            session_id: rand::random::<u32>().to_string().into(),
+            session_version: "0".into(),
+            address: address.clone(),
+        },
+        name: "-".into(),
+        connection: Some(Connection {
+            address,
+            ttl: None,
+            num: None,
+        }),
+        bandwidth: vec![],
+        time: Time { start: 0, stop: 0 },
+        direction: Direction::Inactive,
+        group: vec![],
+        extmap: vec![],
+        extmap_allow_mixed: false,
+        cryptex: false,
+        ice_lite: false,
+        ice_options: IceOptions::default(),
+        ice_ufrag: None,
+        ice_pwd: None,
+        setup: None,
+        fingerprint: vec![],
+        attributes: vec![],
+        media_descriptions,
     }
 }
 

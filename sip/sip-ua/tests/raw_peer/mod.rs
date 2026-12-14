@@ -6,7 +6,7 @@ use sdp_types::SessionDescription;
 use sip_auth::NoopAuthenticator;
 use sip_core::Endpoint;
 use sip_types::header::typed::Contact;
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, fmt, net::SocketAddr, time::Duration};
 use tokio::{net::UdpSocket, time::timeout};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -26,6 +26,14 @@ pub(crate) async fn endpoint() -> TestResult<(Endpoint, Contact)> {
 }
 
 pub(crate) async fn make_call(target: &str) -> TestResult<OutboundCall<EchoMedia>> {
+    make_call_with_media(target, EchoMedia).await
+}
+
+pub(crate) async fn make_call_with_media<M>(target: &str, media: M) -> TestResult<OutboundCall<M>>
+where
+    M: MediaBackend,
+    M::Error: Send + Sync + 'static,
+{
     let (endpoint, contact) = endpoint().await?;
 
     Ok(OutboundCall::make(
@@ -34,7 +42,7 @@ pub(crate) async fn make_call(target: &str) -> TestResult<OutboundCall<EchoMedia
         "<sip:alice@example.org>".parse()?,
         contact,
         target.parse()?,
-        EchoMedia,
+        media,
     )
     .await?)
 }
@@ -201,6 +209,50 @@ impl MediaBackend for EchoMedia {
         offer: SessionDescription,
     ) -> Result<SessionDescription, Self::Error> {
         Ok(offer)
+    }
+
+    async fn run(&mut self) -> Result<Self::Event, Self::Error> {
+        std::future::pending().await
+    }
+}
+
+/// Media backend which refuses every SDP it receives, it sends an offer if `offer` is set
+pub(crate) struct RefusingMedia {
+    pub(crate) offer: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Refused;
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("refused")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl MediaBackend for RefusingMedia {
+    type Error = Refused;
+    type Event = Infallible;
+
+    fn has_media(&self) -> bool {
+        self.offer
+    }
+
+    async fn create_sdp_offer(&mut self) -> Result<SessionDescription, Self::Error> {
+        Ok(SessionDescription::parse(&SDP.into()).unwrap())
+    }
+
+    async fn receive_sdp_answer(&mut self, _: SessionDescription) -> Result<(), Self::Error> {
+        Err(Refused)
+    }
+
+    async fn receive_sdp_offer(
+        &mut self,
+        _: SessionDescription,
+    ) -> Result<SessionDescription, Self::Error> {
+        Err(Refused)
     }
 
     async fn run(&mut self) -> Result<Self::Event, Self::Error> {
