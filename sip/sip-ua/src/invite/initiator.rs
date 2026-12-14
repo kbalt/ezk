@@ -317,6 +317,9 @@ impl InviteInitiator {
                     if let Some(rseq) = &unacknowledged_rseq
                         && let Some(dialog) = self.early_list[index].2.upgrade()
                     {
+                        // https://www.rfc-editor.org/rfc/rfc6141.html#section-4.9
+                        dialog.update_peer_contact(&response.headers)?;
+
                         self.prack_failure = send_prack(&dialog, &response, rseq).await.err();
                         unacknowledged_rseq = None;
                     }
@@ -479,6 +482,10 @@ impl Early {
 
     fn create_session(&mut self, response: &TsxResponse) -> Result<InviteSession, Error> {
         let dialog = self.dialog.as_ref().unwrap();
+
+        // https://www.rfc-editor.org/rfc/rfc6141.html#section-4.9
+        dialog.update_peer_contact(&response.headers)?;
+        dialog.update_route_set(&response.headers);
 
         let (evt_sink, usage_events) = mpsc::channel(4);
 

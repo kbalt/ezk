@@ -85,6 +85,11 @@ impl ReInviteReceived {
         invite_session: &mut InviteSession,
         response: OutgoingResponse,
     ) -> Result<IncomingRequest> {
+        // https://www.rfc-editor.org/rfc/rfc6141.html#section-4.6
+        invite_session
+            .dialog
+            .update_peer_contact(&self.invite.headers)?;
+
         let (ack_sender, ack_recv) = oneshot::channel();
 
         *invite_session.inner.awaited_ack.lock() = Some(AwaitedAck {
@@ -248,6 +253,11 @@ impl InviteSession {
                 match response.line.code.kind() {
                     CodeKind::Provisional => { /* ignore */ }
                     CodeKind::Success => {
+                        // https://www.rfc-editor.org/rfc/rfc6141.html#section-4.7
+                        self.dialog
+                            .update_peer_contact(&response.headers)
+                            .map_err(sip_core::Error::from)?;
+
                         let mut ack =
                             super::create_ack(&self.dialog, &transaction.request().msg).await?;
 
@@ -287,16 +297,7 @@ impl InviteSession {
         event: ReInviteReceived,
         response: OutgoingResponse,
     ) -> Result<IncomingRequest> {
-        let (ack_sender, ack_recv) = oneshot::channel();
-
-        *self.inner.awaited_ack.lock() = Some(AwaitedAck {
-            cseq: event.invite.base_headers.cseq.cseq,
-            ack_sender,
-        });
-
-        let accepted = event.transaction.respond_success(response).await?;
-
-        super::receive_ack(accepted, ack_recv).await
+        event.respond_success(self, response).await
     }
 }
 

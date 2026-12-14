@@ -1,7 +1,11 @@
 //! Scripted UAS on a raw UDP socket and the UAC side of the calls it answers.
 #![allow(dead_code)]
 
-use ezk_sip_ua::{MediaBackend, OutboundCall, dialog::DialogLayer, invite::InviteLayer};
+use ezk_sip_ua::{
+    MediaBackend, OutboundCall,
+    dialog::DialogLayer,
+    invite::{InviteLayer, initiator::InviteInitiator},
+};
 use sdp_types::SessionDescription;
 use sip_auth::NoopAuthenticator;
 use sip_core::{Endpoint, IncomingRequest, Layer, MayTake};
@@ -23,6 +27,22 @@ pub(crate) async fn endpoint() -> TestResult<(Endpoint, Contact)> {
     let contact = Contact::new(format!("<sip:alice@{}>", transport.bound()).parse()?);
 
     Ok((builder.build(), contact))
+}
+
+/// Send an INVITE without body to `target`
+pub(crate) async fn send_invite(target: &str) -> TestResult<InviteInitiator> {
+    let (endpoint, contact) = endpoint().await?;
+    let mut initiator = InviteInitiator::new(
+        endpoint,
+        "<sip:alice@example.org>".parse()?,
+        contact,
+        target.parse()?,
+    );
+
+    let invite = initiator.create_invite();
+    initiator.send_invite(invite).await?;
+
+    Ok(initiator)
 }
 
 pub(crate) async fn make_call(target: &str) -> TestResult<OutboundCall<EchoMedia>> {
@@ -106,11 +126,15 @@ impl Peer {
         to_tag: Option<&str>,
         sdp: Option<&str>,
     ) {
-        self.respond_with_headers(request, status, to_tag, sdp, &[])
+        let contact = format!("<{}>", self.uri());
+        let contact = [("Contact", contact.as_str())];
+        let headers = if to_tag.is_some() { &contact[..] } else { &[] };
+
+        self.respond_with_headers(request, status, to_tag, sdp, headers)
             .await;
     }
 
-    /// Respond like [`Peer::respond`] with the additional `headers`
+    /// Respond to `request` with the additional `headers`, a `to_tag` adds the tag
     pub(crate) async fn respond_with_headers(
         &self,
         request: &str,
@@ -129,7 +153,6 @@ impl Peer {
 
         if let Some(to_tag) = to_tag {
             response.push_str(&format!("To: {};tag={to_tag}\r\n", header(request, "To")));
-            response.push_str(&format!("Contact: <{}>\r\n", self.uri()));
         } else {
             response.push_str(&format!("To: {}\r\n", header(request, "To")));
         }

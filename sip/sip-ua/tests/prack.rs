@@ -8,33 +8,17 @@ use ezk_sip_ua::{
     invite::{
         InviteLayer,
         acceptor::InviteAcceptor,
-        initiator::{EarlyResponse, InviteInitiator, PrackError, Response},
+        initiator::{EarlyResponse, PrackError, Response},
     },
 };
 use raw_peer::{
-    CaptureInvites, Peer, RefusingMedia, TestResult, cseq, endpoint, header, headers, make_call,
-    make_call_with_media, tag, uri,
+    CaptureInvites, Peer, RefusingMedia, TestResult, cseq, header, headers, make_call,
+    make_call_with_media, send_invite, tag, uri,
 };
 use sip_core::Endpoint;
 use sip_types::{Method, StatusCode, header::typed::Contact, uri::NameAddr};
 use std::time::Duration;
 use tokio::{sync::mpsc, time::timeout};
-
-/// Send an INVITE without body to `target`
-async fn send_invite(target: &str) -> TestResult<InviteInitiator> {
-    let (endpoint, contact) = endpoint().await?;
-    let mut initiator = InviteInitiator::new(
-        endpoint,
-        "<sip:alice@example.org>".parse()?,
-        contact,
-        target.parse()?,
-    );
-
-    let invite = initiator.create_invite();
-    initiator.send_invite(invite).await?;
-
-    Ok(initiator)
-}
 
 fn supports_100rel(invite: &str) -> bool {
     headers(invite, "Supported")
@@ -45,12 +29,17 @@ fn supports_100rel(invite: &str) -> bool {
 
 /// Send `status` to `invite` reliably with `rseq`, from the early dialog with the To tag `to_tag`
 async fn respond_reliably(peer: &Peer, invite: &str, status: &str, to_tag: &str, rseq: u32) {
+    let contact = format!("<{}>", peer.uri());
     peer.respond_with_headers(
         invite,
         status,
         Some(to_tag),
         None,
-        &[("Require", "100rel"), ("RSeq", &rseq.to_string())],
+        &[
+            ("Contact", &contact),
+            ("Require", "100rel"),
+            ("RSeq", &rseq.to_string()),
+        ],
     )
     .await;
 }

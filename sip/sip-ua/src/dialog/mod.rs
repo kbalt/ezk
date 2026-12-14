@@ -2,13 +2,14 @@ use self::layer::DialogEntry;
 use crate::auth::{AuthError, AuthenticatorError, RequestAuth, SharedAuthenticator};
 use crate::util::{random_sequence_number, random_string};
 use bytesstr::BytesStr;
+use parking_lot as pl;
 use sip_auth::NoopAuthenticator;
 use sip_core::transaction::TsxResponse;
 use sip_core::transport::{OutgoingResponse, TargetTransportInfo};
 use sip_core::{Endpoint, IncomingRequest, Request, Result};
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{CSeq, CallID, Contact, FromTo, MaxForwards, Routing};
-use sip_types::{Method, Name, StatusCode};
+use sip_types::{Headers, Method, Name, StatusCode};
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
@@ -42,13 +43,13 @@ pub struct Dialog {
 
     /// Remote Contact header, used to construct requests inside the dialog
     /// as its the target URI.
-    pub peer_contact: Contact,
+    pub peer_contact: pl::Mutex<Contact>,
 
     /// CallID of the Dialog which is part of the dialog key
     pub call_id: CallID,
 
     /// Dialog's Route set, must be set with every request
-    pub route_set: Vec<Routing>,
+    pub route_set: pl::Mutex<Vec<Routing>>,
 
     /// Was a secure transport used to construct this dialog
     /// Requires all future requests to also use secure transports
@@ -84,9 +85,9 @@ impl Dialog {
             local_fromto: request.base_headers.to.clone(),
             peer_fromto: request.base_headers.from.clone(),
             local_contact,
-            peer_contact: request.headers.get_named()?,
+            peer_contact: pl::Mutex::new(request.headers.get_named()?),
             call_id: request.base_headers.call_id.clone(),
-            route_set,
+            route_set: pl::Mutex::new(route_set),
             // TODO check how this works exactly
             secure: request.line.uri.sips,
             target_tp_info: Default::default(),
@@ -119,8 +120,22 @@ impl Dialog {
         }
     }
 
+    /// Replace the remote target with the Contact in `headers`, if present
+    pub fn update_peer_contact(&self, headers: &Headers) -> Result<(), HeaderError> {
+        if let Some(contact) = headers.try_get_named::<Contact>() {
+            *self.peer_contact.lock() = contact?;
+        }
+
+        Ok(())
+    }
+
+    /// Replace the route set with the Record-Route of the response `headers`, in reverse order
+    pub fn update_route_set(&self, headers: &Headers) {
+        *self.route_set.lock() = client_builder::client_route_set(headers);
+    }
+
     pub fn create_request(&self, method: Method, cseq: Option<u32>) -> Request {
-        let mut request = Request::new(method.clone(), self.peer_contact.uri.uri.clone());
+        let mut request = Request::new(method.clone(), self.peer_contact.lock().uri.uri.clone());
 
         let cseq = match cseq {
             Some(cseq) => cseq,
@@ -142,8 +157,10 @@ impl Dialog {
             request.headers.insert_named(&self.local_contact);
         }
 
-        if !self.route_set.is_empty() {
-            request.headers.insert_type(Name::ROUTE, &self.route_set);
+        let route_set = self.route_set.lock();
+
+        if !route_set.is_empty() {
+            request.headers.insert_type(Name::ROUTE, &*route_set);
         }
 
         request
@@ -251,9 +268,9 @@ mod tests {
             local_fromto: FromTo::new(NameAddr::uri(local_uri), Some("local-tag".into())),
             peer_fromto: FromTo::new(NameAddr::uri(peer_uri), Some("peer-tag".into())),
             local_contact: Contact::new(NameAddr::uri(local_contact_uri)),
-            peer_contact: Contact::new(NameAddr::uri(peer_contact_uri)),
+            peer_contact: pl::Mutex::new(Contact::new(NameAddr::uri(peer_contact_uri))),
             call_id: CallID::new("call-id"),
-            route_set: Vec::new(),
+            route_set: pl::Mutex::new(Vec::new()),
             secure: false,
             target_tp_info: Mutex::new(TargetTransportInfo::default()),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),

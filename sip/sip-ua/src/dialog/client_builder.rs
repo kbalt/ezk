@@ -3,6 +3,7 @@ use crate::auth::SharedAuthenticator;
 use crate::dialog::layer::DialogEntry;
 use crate::util::{random_sequence_number, random_string};
 use bytes::Bytes;
+use parking_lot as pl;
 use sip_auth::NoopAuthenticator;
 use sip_core::transaction::TsxResponse;
 use sip_core::transport::TargetTransportInfo;
@@ -92,9 +93,9 @@ impl ClientDialogBuilder {
             local_fromto: self.local_fromto.clone(),
             peer_fromto: response.base_headers.to.clone(),
             local_contact: self.local_contact.clone(),
-            peer_contact: response.headers.get_named()?,
+            peer_contact: pl::Mutex::new(response.headers.get_named()?),
             call_id: self.call_id.clone(),
-            route_set: client_route_set(&response.headers),
+            route_set: pl::Mutex::new(client_route_set(&response.headers)),
             secure: self.secure,
             target_tp_info: Mutex::new(self.target_tp_info.clone()),
             authenticator: self.authenticator.clone(),
@@ -111,7 +112,7 @@ impl ClientDialogBuilder {
     }
 }
 
-fn client_route_set(headers: &Headers) -> Vec<Routing> {
+pub(super) fn client_route_set(headers: &Headers) -> Vec<Routing> {
     let mut route_set: Vec<Routing> = headers.get(Name::RECORD_ROUTE).unwrap_or_default();
     route_set.reverse();
     route_set
