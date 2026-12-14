@@ -9,7 +9,7 @@ use ezk_sip_ua::{
         acceptor::InviteAcceptor,
         create_ack,
         initiator::{InviteInitiator, Response},
-        session::{InviteSession, SessionRefreshError},
+        session::InviteSession,
     },
 };
 use sdp_types::SessionDescription;
@@ -117,9 +117,7 @@ async fn challenged_refresh_is_sent_again_with_credentials() -> TestResult {
             assert_eq!(invite.base_headers.cseq.cseq, cseq + 1);
             assert_eq!(raw_values(&invite, Name::REQUIRE), ["timer"]);
             assert_credentials(&invite, "nonce-1", 1);
-            let response = peer
-                .dialog
-                .create_response(&invite, StatusCode::OK, None)?;
+            let response = peer.dialog.create_response(&invite, StatusCode::OK, None)?;
             let _ = peer
                 .endpoint
                 .create_server_inv_tsx(&mut invite)
@@ -135,11 +133,50 @@ async fn challenged_refresh_is_sent_again_with_credentials() -> TestResult {
             TestResult::Ok(())
         };
 
-        // refresh() only returns once its INVITE transaction timed out, long after the exchange
-        tokio::select! {
-            result = session.refresh() => panic!("refresh returned before the exchange was done: {result:?}"),
-            result = peer_side => result,
+        let (result, peer_result) = tokio::join!(session.refresh(), peer_side);
+        peer_result?;
+        result?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_returns_after_the_ack_and_acknowledges_retransmissions() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+
+        let peer_side = async {
+            let mut invite = peer.recv(Method::INVITE).await;
+            let response = peer.dialog.create_response(&invite, StatusCode::OK, None)?;
+            let _ = peer
+                .endpoint
+                .create_server_inv_tsx(&mut invite)
+                .respond_success(response)
+                .await?;
+
+            // A received request that is kept alive absorbs its own retransmissions
+            let ack = peer.recv(Method::ACK).await;
+            let ack_rows = [raw_values(&ack, Name::VIA), raw_values(&ack, Name::CSEQ)];
+            TestResult::Ok((invite, ack_rows))
+        };
+
+        let (result, peer_result) = tokio::join!(session.refresh(), peer_side);
+        result?;
+        let (invite, ack_rows) = peer_result?;
+
+        for _ in 0..2 {
+            let mut response = peer.dialog.create_response(&invite, StatusCode::OK, None)?;
+            peer.endpoint.send_outgoing_response(&mut response).await?;
+
+            let ack = peer.recv(Method::ACK).await;
+            assert_eq!(
+                [raw_values(&ack, Name::VIA), raw_values(&ack, Name::CSEQ)],
+                ack_rows
+            );
         }
+        Ok(())
     })
     .await?
 }
@@ -175,17 +212,13 @@ async fn challenge_after_the_refresh_succeeded_is_not_answered() -> TestResult {
 
         let (result, peer_result) = tokio::join!(session.refresh(), peer_side);
         peer_result?;
+        result?;
 
         assert!(
-            matches!(
-                result,
-                Err(SessionRefreshError::UnexpectedStatus(
-                    StatusCode::PROXY_AUTHENTICATION_REQUIRED
-                ))
-            ),
-            "{result:?}"
+            timeout(Duration::from_millis(300), peer.requests.recv())
+                .await
+                .is_err()
         );
-        assert!(peer.requests.try_recv().is_err());
         Ok(())
     })
     .await?

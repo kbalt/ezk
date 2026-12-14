@@ -4,8 +4,8 @@ use crate::auth::{AuthError, AuthenticatorError, RequestAuth};
 use crate::dialog::{Dialog, UsageGuard};
 use crate::invite::AwaitedAck;
 use sip_core::transaction::consts::T4;
-use sip_core::transaction::{ServerInvTsx, TsxResponse};
-use sip_core::transport::OutgoingResponse;
+use sip_core::transaction::{ClientInvTsx, ServerInvTsx, TsxResponse};
+use sip_core::transport::{OutgoingRequest, OutgoingResponse};
 use sip_core::{Endpoint, IncomingRequest, Result};
 use sip_types::header::typed::Refresher;
 use sip_types::{CodeKind, Method, StatusCode};
@@ -244,35 +244,32 @@ impl InviteSession {
                     .await?
             };
 
-            let mut ack = None;
-
             while let Some(response) = transaction.receive().await? {
                 match response.line.code.kind() {
                     CodeKind::Provisional => { /* ignore */ }
                     CodeKind::Success => {
-                        let ack = if let Some(ack) = &mut ack {
-                            ack
-                        } else {
-                            let ack_req =
-                                super::create_ack(&self.dialog, &transaction.request().msg).await?;
-
-                            ack.insert(ack_req)
-                        };
+                        let mut ack =
+                            super::create_ack(&self.dialog, &transaction.request().msg).await?;
 
                         self.endpoint
-                            .send_outgoing_request(ack)
+                            .send_outgoing_request(&mut ack)
                             .await
                             .map_err(sip_core::Error::from)?;
+
+                        tokio::spawn(acknowledge_retransmissions(
+                            self.endpoint.clone(),
+                            transaction,
+                            ack,
+                        ));
+
+                        return Ok(());
                     }
                     _ => {
-                        // The 2xx is the only final response of a re-INVITE, a challenge after it is not answered
-                        if ack.is_none()
-                            && auth.handle_response(
-                                &mut authenticator,
-                                &transaction.request().msg,
-                                &response,
-                            )?
-                        {
+                        if auth.handle_response(
+                            &mut authenticator,
+                            &transaction.request().msg,
+                            &response,
+                        )? {
                             continue 'authorize;
                         }
 
@@ -300,6 +297,18 @@ impl InviteSession {
         let accepted = event.transaction.respond_success(response).await?;
 
         super::receive_ack(accepted, ack_recv).await
+    }
+}
+
+async fn acknowledge_retransmissions(
+    endpoint: Endpoint,
+    mut transaction: ClientInvTsx,
+    mut ack: OutgoingRequest,
+) {
+    while let Ok(Some(response)) = transaction.receive().await {
+        if let CodeKind::Success = response.line.code.kind() {
+            let _ = endpoint.send_outgoing_request(&mut ack).await;
+        }
     }
 }
 
