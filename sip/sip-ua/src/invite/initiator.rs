@@ -1,7 +1,7 @@
 // TODO: remove clippy allow
 #![allow(clippy::large_enum_variant)]
 
-use super::prack::get_rseq;
+use super::prack::{create_prack, get_rseq};
 use super::session::{InviteSession, Role};
 use super::timer::InitiatorTimerConfig;
 use super::{Inner, InviteSessionState, InviteUsage};
@@ -15,10 +15,10 @@ use sip_core::{Endpoint, Error, Request};
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{Contact, RSeq, Refresher, Supported};
 use sip_types::uri::{NameAddr, SipUri};
-use sip_types::{Method, Name};
+use sip_types::{CodeKind, Method, Name, StatusCode};
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{Mutex, mpsc};
@@ -30,7 +30,31 @@ pub enum Response {
     Early(Early, TsxResponse, Option<RSeq>),
     Session(InviteSession, TsxResponse),
     EarlyEvent,
+    /// The PRACK of the reliable provisional response returned before failed
+    PrackFailed(PrackError),
     Finished,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrackError {
+    #[error(transparent)]
+    Core(#[from] sip_core::Error),
+    #[error("Authentication of PRACK request failed")]
+    Auth(#[source] AuthenticatorError),
+    #[error("Authentication of PRACK request was rejected too often")]
+    TooManyRejections,
+    #[error("Unexpected status code {0:?}")]
+    UnexpectedStatus(StatusCode),
+}
+
+impl From<AuthError<AuthenticatorError>> for PrackError {
+    fn from(error: AuthError<AuthenticatorError>) -> Self {
+        match error {
+            AuthError::Core(error) => Self::Core(error),
+            AuthError::Auth(error) => Self::Auth(error),
+            AuthError::TooManyRejections => Self::TooManyRejections,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -45,10 +69,16 @@ pub struct InviteInitiator {
     /// They still need to be able to receive their respective responses
     /// from the main INVITE transaction. Responses inside an early dialog
     /// will be forwarded using the channel.
-    early_list: Vec<(BytesStr, mpsc::Sender<EarlyEvent>)>,
+    early_list: Vec<(BytesStr, mpsc::Sender<EarlyEvent>, Weak<Dialog>)>,
 
     /// Map of crated sessions and the ACK reques for retransmits if another 200 OK is received
     created_sessions: HashMap<BytesStr, OutgoingRequest>,
+
+    /// RSeq of the last in-order reliable provisional response of each early dialog
+    rseqs: HashMap<BytesStr, u32>,
+
+    /// Failure of the last PRACK, returned by the next call to [`InviteInitiator::receive`]
+    prack_failure: Option<PrackError>,
 
     pub support_timer: bool,
     pub support_100rel: bool,
@@ -70,6 +100,8 @@ impl InviteInitiator {
             transaction: None,
             early_list: vec![],
             created_sessions: HashMap::new(),
+            rseqs: HashMap::new(),
+            prack_failure: None,
             support_timer: true,
             support_100rel: true,
             timer_config: InitiatorTimerConfig {
@@ -122,7 +154,10 @@ impl InviteInitiator {
 
         loop {
             match self.receive().await? {
-                Response::Provisional(..) | Response::Early(..) | Response::EarlyEvent => {}
+                Response::Provisional(..)
+                | Response::Early(..)
+                | Response::EarlyEvent
+                | Response::PrackFailed(..) => {}
                 Response::Session(mut session, ..) => {
                     let ack = self.create_ack(&session).await?;
                     self.acknowledge(&session, ack).await?;
@@ -141,7 +176,10 @@ impl InviteInitiator {
     pub async fn terminate_remaining_sessions(mut self) {
         while let Ok(response) = self.receive().await {
             match response {
-                Response::Provisional(..) | Response::Early(..) | Response::EarlyEvent => {}
+                Response::Provisional(..)
+                | Response::Early(..)
+                | Response::EarlyEvent
+                | Response::PrackFailed(..) => {}
                 Response::Session(mut session, ..) => {
                     if let Ok(ack) = self.create_ack(&session).await
                         && self.acknowledge(&session, ack).await.is_ok()
@@ -198,6 +236,10 @@ impl InviteInitiator {
     }
 
     pub async fn receive(&mut self) -> Result<Response, Error> {
+        if let Some(error) = self.prack_failure.take() {
+            return Ok(Response::PrackFailed(error));
+        }
+
         let transaction = self
             .transaction
             .as_mut()
@@ -217,7 +259,7 @@ impl InviteInitiator {
             }
 
             if code >= 300 {
-                for (_, early) in self.early_list.drain(..) {
+                for (_, early, _) in self.early_list.drain(..) {
                     if early.send(EarlyEvent::Terminate).await.is_err() {
                         log::warn!(
                             "failed to forward termination event, receiver of early dropped"
@@ -248,20 +290,50 @@ impl InviteInitiator {
                 continue;
             }
 
-            // Forward the response to the early dialog of its tag, unless that early dialog was dropped
-            let response = match self.early_list.iter().position(|(tag, _)| tag == to_tag) {
-                Some(index) => match self.early_list[index]
-                    .1
-                    .send(EarlyEvent::Response(response))
-                    .await
+            let rseq = match code {
+                101..=199 => get_rseq(&response),
+                _ => None,
+            };
+
+            if let Some(rseq) = &rseq {
+                // https://www.rfc-editor.org/rfc/rfc3262.html#section-4
+                if self
+                    .rseqs
+                    .get(to_tag)
+                    .is_some_and(|last| rseq.0 != last.wrapping_add(1))
                 {
-                    Ok(()) => return Ok(Response::EarlyEvent),
-                    Err(SendError(EarlyEvent::Response(response))) => {
-                        self.early_list.swap_remove(index);
-                        response
+                    // Retransmitted or out of order
+                    continue;
+                }
+
+                self.rseqs.insert(to_tag.clone(), rseq.0);
+            }
+
+            let mut unacknowledged_rseq = rseq.clone();
+
+            // Forward the response to the early dialog of its tag, unless that early dialog was dropped
+            let response = match self.early_list.iter().position(|(tag, ..)| tag == to_tag) {
+                Some(index) => {
+                    if let Some(rseq) = &unacknowledged_rseq
+                        && let Some(dialog) = self.early_list[index].2.upgrade()
+                    {
+                        self.prack_failure = send_prack(&dialog, &response, rseq).await.err();
+                        unacknowledged_rseq = None;
                     }
-                    Err(SendError(EarlyEvent::Terminate)) => unreachable!(),
-                },
+
+                    match self.early_list[index]
+                        .1
+                        .send(EarlyEvent::Response(response))
+                        .await
+                    {
+                        Ok(()) => return Ok(Response::EarlyEvent),
+                        Err(SendError(EarlyEvent::Response(response))) => {
+                            self.early_list.swap_remove(index);
+                            response
+                        }
+                        Err(SendError(EarlyEvent::Terminate)) => unreachable!(),
+                    }
+                }
                 None => response,
             };
 
@@ -274,7 +346,10 @@ impl InviteInitiator {
 
                     let early = self.create_early_dialog(&response)?;
 
-                    let rseq = get_rseq(&response);
+                    if let Some(rseq) = &unacknowledged_rseq {
+                        let dialog = early.dialog.as_ref().expect("early dialog has a dialog");
+                        self.prack_failure = send_prack(dialog, &response, rseq).await.err();
+                    }
 
                     return Ok(Response::Early(early, response, rseq));
                 }
@@ -289,12 +364,12 @@ impl InviteInitiator {
     }
 
     fn create_early_dialog(&mut self, response: &TsxResponse) -> Result<Early, HeaderError> {
-        let dialog = self.dialog_builder.create_dialog_from_response(response)?;
+        let dialog = Arc::new(self.dialog_builder.create_dialog_from_response(response)?);
         let to_tag = dialog.peer_fromto.tag.clone().unwrap();
 
         let (tx, response_rx) = mpsc::channel(4);
 
-        self.early_list.push((to_tag, tx));
+        self.early_list.push((to_tag, tx, Arc::downgrade(&dialog)));
 
         Ok(Early {
             endpoint: self.dialog_builder.endpoint.clone(),
@@ -338,8 +413,24 @@ impl InviteInitiator {
             usage_events,
             session_timer,
             usage_guard,
-            dialog,
+            Arc::new(dialog),
         ))
+    }
+}
+
+/// Send the PRACK of the reliable provisional `response` and wait for its final response
+async fn send_prack(
+    dialog: &Dialog,
+    response: &TsxResponse,
+    rseq: &RSeq,
+) -> Result<(), PrackError> {
+    let prack_response = dialog
+        .send_request(|| create_prack(dialog, response, rseq.0))
+        .await?;
+
+    match prack_response.line.code.kind() {
+        CodeKind::Success => Ok(()),
+        _ => Err(PrackError::UnexpectedStatus(prack_response.line.code)),
     }
 }
 
@@ -352,7 +443,7 @@ enum EarlyEvent {
 #[derive(Debug)]
 pub struct Early {
     endpoint: Endpoint,
-    dialog: Option<Dialog>,
+    dialog: Option<Arc<Dialog>>,
 
     response_rx: mpsc::Receiver<EarlyEvent>,
 
@@ -387,7 +478,7 @@ impl Early {
     }
 
     fn create_session(&mut self, response: &TsxResponse) -> Result<InviteSession, Error> {
-        let dialog = self.dialog.as_mut().unwrap();
+        let dialog = self.dialog.as_ref().unwrap();
 
         let (evt_sink, usage_events) = mpsc::channel(4);
 

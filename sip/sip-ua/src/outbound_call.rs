@@ -1,6 +1,6 @@
 use crate::auth::{AuthError, AuthenticatorError, RequestAuth, SharedAuthenticator};
 use crate::invite::{
-    initiator::{Early, EarlyResponse, InviteInitiator, Response},
+    initiator::{Early, EarlyResponse, InviteInitiator, PrackError, Response},
     session::InviteSession,
 };
 use crate::{MediaBackend, call::Call, media_backend::CONTENT_TYPE_SDP};
@@ -64,6 +64,8 @@ pub enum MakeCallCompletionError<M> {
     Media(M),
     #[error("Missing SDP in response")]
     MissingSdpInResponse,
+    #[error("PRACK of a reliable provisional response failed")]
+    Prack(#[source] PrackError),
 }
 
 impl<M> From<AuthError<AuthenticatorError>> for MakeCallCompletionError<M> {
@@ -127,6 +129,10 @@ impl<M: MediaBackend> OutboundCall<M> {
             None
         };
 
+        // TODO: disable 100rel we expect remote to make an offer. This offer could come in a reliable provisional response
+        //       requiring us to provide the answer as part of the PRACK.
+        initiator.support_100rel = sdp_offer.is_some();
+
         let mut auth = RequestAuth::default();
 
         'authorize: loop {
@@ -188,7 +194,7 @@ impl<M: MediaBackend> OutboundCall<M> {
                             }),
                         });
                     }
-                    Response::EarlyEvent => {
+                    Response::EarlyEvent | Response::PrackFailed(..) => {
                         // technically unreachable, so just ignoring it
                     }
                     Response::Finished => {
@@ -265,6 +271,9 @@ impl<M: MediaBackend> OutboundCall<M> {
                 }
                 Response::EarlyEvent => {
                     // We received an internal message that was forwarded to an early handle
+                }
+                Response::PrackFailed(error) => {
+                    return Err(MakeCallCompletionError::Prack(error));
                 }
                 Response::Finished => {
                     unreachable!("function returns on all call termination events")

@@ -4,10 +4,10 @@
 use ezk_sip_ua::{MediaBackend, OutboundCall, dialog::DialogLayer, invite::InviteLayer};
 use sdp_types::SessionDescription;
 use sip_auth::NoopAuthenticator;
-use sip_core::Endpoint;
-use sip_types::header::typed::Contact;
+use sip_core::{Endpoint, IncomingRequest, Layer, MayTake};
+use sip_types::{Method, header::typed::Contact};
 use std::{convert::Infallible, fmt, net::SocketAddr, time::Duration};
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -106,9 +106,25 @@ impl Peer {
         to_tag: Option<&str>,
         sdp: Option<&str>,
     ) {
+        self.respond_with_headers(request, status, to_tag, sdp, &[])
+            .await;
+    }
+
+    /// Respond like [`Peer::respond`] with the additional `headers`
+    pub(crate) async fn respond_with_headers(
+        &self,
+        request: &str,
+        status: &str,
+        to_tag: Option<&str>,
+        sdp: Option<&str>,
+        headers: &[(&str, &str)],
+    ) {
         let mut response = format!("SIP/2.0 {status}\r\n");
         for name in ["Via", "From", "Call-ID", "CSeq"] {
             response.push_str(&format!("{name}: {}\r\n", header(request, name)));
+        }
+        for (name, value) in headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
         }
 
         if let Some(to_tag) = to_tag {
@@ -257,5 +273,21 @@ impl MediaBackend for RefusingMedia {
 
     async fn run(&mut self) -> Result<Self::Event, Self::Error> {
         std::future::pending().await
+    }
+}
+
+/// Hands initial INVITEs to the test instead of the invite layer
+pub(crate) struct CaptureInvites(pub(crate) mpsc::UnboundedSender<IncomingRequest>);
+
+#[async_trait::async_trait]
+impl Layer for CaptureInvites {
+    fn name(&self) -> &'static str {
+        "capture-invites"
+    }
+
+    async fn receive(&self, _: &Endpoint, request: MayTake<'_, IncomingRequest>) {
+        if request.line.method == Method::INVITE && request.base_headers.to.tag.is_none() {
+            let _ = self.0.send(request.take());
+        }
     }
 }

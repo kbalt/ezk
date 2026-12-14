@@ -301,7 +301,7 @@ impl InviteAcceptor {
                 events,
                 session_timer,
                 self.usage_guard.take().unwrap(),
-                dialog,
+                Arc::new(dialog),
             );
 
             Ok((session, ack))

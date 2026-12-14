@@ -3,9 +3,9 @@
 mod raw_peer;
 
 use ezk_sip_ua::{AcceptCallError, InboundCall, dialog::DialogLayer, invite::InviteLayer};
-use raw_peer::{Refused, RefusingMedia, SDP, TestResult, header, tag};
-use sip_core::{Endpoint, IncomingRequest, Layer, MayTake};
-use sip_types::{Method, header::typed::Contact, uri::NameAddr};
+use raw_peer::{CaptureInvites, Refused, RefusingMedia, SDP, TestResult, header, tag};
+use sip_core::Endpoint;
+use sip_types::{header::typed::Contact, uri::NameAddr};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
@@ -126,20 +126,4 @@ async fn respond(socket: &UdpSocket, target: SocketAddr, request: &str, status: 
     response.push_str("Content-Length: 0\r\n\r\n");
 
     socket.send_to(response.as_bytes(), target).await.unwrap();
-}
-
-/// Hands initial INVITEs to the test instead of the invite layer
-struct CaptureInvites(mpsc::UnboundedSender<IncomingRequest>);
-
-#[async_trait::async_trait]
-impl Layer for CaptureInvites {
-    fn name(&self) -> &'static str {
-        "capture-invites"
-    }
-
-    async fn receive(&self, _: &Endpoint, request: MayTake<'_, IncomingRequest>) {
-        if request.line.method == Method::INVITE && request.base_headers.to.tag.is_none() {
-            let _ = self.0.send(request.take());
-        }
-    }
 }

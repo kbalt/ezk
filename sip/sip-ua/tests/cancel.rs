@@ -10,9 +10,11 @@ use ezk_sip_ua::{
         initiator::{InviteInitiator, Response},
     },
 };
-use raw_peer::{Peer, SDP, TestResult, branch, cseq, endpoint, header, headers, make_call, uri};
-use sip_core::{Endpoint, IncomingRequest, Layer, MayTake};
-use sip_types::{Method, StatusCode, header::typed::Contact, uri::NameAddr};
+use raw_peer::{
+    CaptureInvites, Peer, SDP, TestResult, branch, cseq, endpoint, header, headers, make_call, uri,
+};
+use sip_core::Endpoint;
+use sip_types::{StatusCode, header::typed::Contact, uri::NameAddr};
 use std::time::Duration;
 use tokio::{sync::mpsc, time::timeout};
 
@@ -220,19 +222,4 @@ async fn ringing_ezk_uas_is_cancelled() -> TestResult {
         Ok(())
     })
     .await?
-}
-
-struct CaptureInvites(mpsc::UnboundedSender<IncomingRequest>);
-
-#[async_trait::async_trait]
-impl Layer for CaptureInvites {
-    fn name(&self) -> &'static str {
-        "capture-invites"
-    }
-
-    async fn receive(&self, _: &Endpoint, request: MayTake<'_, IncomingRequest>) {
-        if request.line.method == Method::INVITE && request.base_headers.to.tag.is_none() {
-            let _ = self.0.send(request.take());
-        }
-    }
 }

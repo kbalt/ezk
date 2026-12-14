@@ -106,7 +106,7 @@ impl InviteSession {
         usage_events: mpsc::Receiver<UsageEvent>,
         session_timer: SessionTimer,
         usage_guard: UsageGuard,
-        dialog: Dialog,
+        dialog: Arc<Dialog>,
     ) -> Self {
         Self {
             endpoint,
@@ -115,7 +115,7 @@ impl InviteSession {
             usage_events,
             session_timer,
             usage_guard: Arc::new(usage_guard),
-            dialog: Arc::new(dialog),
+            dialog,
         }
     }
 
