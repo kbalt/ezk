@@ -15,7 +15,7 @@ use sip_core::{Endpoint, Error, Request};
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{CSeq, Contact, RSeq, Refresher, Supported};
 use sip_types::uri::{NameAddr, SipUri};
-use sip_types::{Method, Name, StatusCode};
+use sip_types::{CodeKind, Method, Name, StatusCode};
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -143,6 +143,8 @@ impl InviteInitiator {
                     early.cancel().await?;
                 }
                 Response::Session(mut session, ..) => {
+                    let ack = self.create_ack(&session).await?;
+                    self.acknowledge(&session, ack).await?;
                     session.terminate().await?;
                 }
                 Response::EarlyEvent => {}
@@ -166,6 +168,32 @@ impl InviteInitiator {
                 .expect("peer From/To header has to have a tag"),
             ack,
         );
+    }
+
+    /// Create the ACK of the 2xx response that created `session`
+    pub async fn create_ack(&self, session: &InviteSession) -> Result<OutgoingRequest, Error> {
+        let transaction = self
+            .transaction
+            .as_ref()
+            .expect("must send invite before calling create_ack");
+
+        super::create_ack(&session.dialog, &transaction.request().msg).await
+    }
+
+    /// Send `ack` for `session`, it is sent again for every retransmission of the session's 2xx response
+    pub async fn acknowledge(
+        &mut self,
+        session: &InviteSession,
+        mut ack: OutgoingRequest,
+    ) -> Result<(), Error> {
+        self.dialog_builder
+            .endpoint
+            .send_outgoing_request(&mut ack)
+            .await?;
+
+        self.set_acknowledge(session, ack);
+
+        Ok(())
     }
 
     pub async fn receive(&mut self) -> Result<Response, Error> {
@@ -231,7 +259,8 @@ impl InviteInitiator {
                         return Ok(Response::Provisional(response));
                     }
 
-                    let early = self.create_early_dialog(&response)?;
+                    let invite = transaction.request().msg.clone();
+                    let early = self.create_early_dialog(&response, invite)?;
 
                     let rseq = get_rseq(&response);
 
@@ -247,7 +276,11 @@ impl InviteInitiator {
         }
     }
 
-    fn create_early_dialog(&mut self, response: &TsxResponse) -> Result<Early, HeaderError> {
+    fn create_early_dialog(
+        &mut self,
+        response: &TsxResponse,
+        invite: Request,
+    ) -> Result<Early, HeaderError> {
         let dialog = self.dialog_builder.create_dialog_from_response(response)?;
         let to_tag = dialog.peer_fromto.tag.clone().unwrap();
 
@@ -258,6 +291,7 @@ impl InviteInitiator {
         Ok(Early {
             endpoint: self.dialog_builder.endpoint.clone(),
             dialog: Some(dialog),
+            invite,
             invite_cseq: response.base_headers.cseq.cseq,
             response_rx,
             timer_config: self.timer_config,
@@ -314,6 +348,7 @@ pub struct Early {
     endpoint: Endpoint,
     dialog: Option<Dialog>,
 
+    invite: Request,
     invite_cseq: u32,
 
     response_rx: mpsc::Receiver<EarlyEvent>,
@@ -330,8 +365,6 @@ pub enum EarlyResponse {
 
 impl Early {
     pub fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<EarlyResponse, Error>> {
-        let dialog = self.dialog.as_mut().unwrap();
-
         match ready!(self.response_rx.poll_recv(cx)).expect("dropped initiator") {
             EarlyEvent::Response(response) => match response.line.code.into_u16() {
                 101..=199 => {
@@ -340,39 +373,7 @@ impl Early {
                     Poll::Ready(Ok(EarlyResponse::Provisional(response, rseq)))
                 }
                 200..=299 => {
-                    let (evt_sink, usage_events) = mpsc::channel(4);
-
-                    let supported = response
-                        .headers
-                        .get_named::<Vec<Supported>>()
-                        .unwrap_or_default();
-
-                    let peer_supports_timer = supported.iter().any(|ext| ext.0 == "timer");
-                    let peer_supports_100rel = supported.iter().any(|ext| ext.0 == "100rel");
-
-                    let inner = Arc::new(Inner {
-                        state: Mutex::new(InviteSessionState::Established { evt_sink }),
-                        peer_supports_timer,
-                        peer_supports_100rel,
-                        awaited_ack: pl::Mutex::new(None),
-                        awaited_prack: pl::Mutex::new(None),
-                    });
-
-                    let usage_guard = dialog.register_usage(InviteUsage {
-                        inner: inner.clone(),
-                    });
-
-                    let session_timer = self.timer_config.create_timer_from_response(&response)?;
-
-                    let session = InviteSession::new(
-                        self.endpoint.clone(),
-                        inner,
-                        Role::Uac,
-                        usage_events,
-                        session_timer,
-                        usage_guard,
-                        self.dialog.take().unwrap(),
-                    );
+                    let session = self.create_session(&response)?;
 
                     Poll::Ready(Ok(EarlyResponse::Success(session, response)))
                 }
@@ -382,11 +383,49 @@ impl Early {
         }
     }
 
+    fn create_session(&mut self, response: &TsxResponse) -> Result<InviteSession, Error> {
+        let dialog = self.dialog.as_mut().unwrap();
+
+        let (evt_sink, usage_events) = mpsc::channel(4);
+
+        let supported = response
+            .headers
+            .get_named::<Vec<Supported>>()
+            .unwrap_or_default();
+
+        let peer_supports_timer = supported.iter().any(|ext| ext.0 == "timer");
+        let peer_supports_100rel = supported.iter().any(|ext| ext.0 == "100rel");
+
+        let inner = Arc::new(Inner {
+            state: Mutex::new(InviteSessionState::Established { evt_sink }),
+            peer_supports_timer,
+            peer_supports_100rel,
+            awaited_ack: pl::Mutex::new(None),
+            awaited_prack: pl::Mutex::new(None),
+        });
+
+        let usage_guard = dialog.register_usage(InviteUsage {
+            inner: inner.clone(),
+        });
+
+        let session_timer = self.timer_config.create_timer_from_response(response)?;
+
+        Ok(InviteSession::new(
+            self.endpoint.clone(),
+            inner,
+            Role::Uac,
+            usage_events,
+            session_timer,
+            usage_guard,
+            self.dialog.take().unwrap(),
+        ))
+    }
+
     pub async fn receive(&mut self) -> Result<EarlyResponse, Error> {
         poll_fn(|cx| self.poll_receive(cx)).await
     }
 
-    pub async fn cancel(mut self) -> Result<(), Error> {
+    pub async fn cancel(mut self) -> Result<(), AuthError<AuthenticatorError>> {
         let dialog = self.dialog.as_mut().unwrap();
 
         let request = dialog.create_request(Method::CANCEL, Some(self.invite_cseq));
@@ -405,6 +444,20 @@ impl Early {
         loop {
             match self.response_rx.recv().await {
                 Some(EarlyEvent::Response(response)) => {
+                    if response.line.code.kind() == CodeKind::Success {
+                        let mut session = self.create_session(&response)?;
+
+                        let mut ack = super::create_ack(&session.dialog, &self.invite).await?;
+                        self.endpoint
+                            .send_outgoing_request(&mut ack)
+                            .await
+                            .map_err(Error::Io)?;
+
+                        session.terminate().await?;
+
+                        return Ok(());
+                    }
+
                     if response.line.code == StatusCode::REQUEST_TERMINATED {
                         return Ok(());
                     }

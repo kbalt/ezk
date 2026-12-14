@@ -212,6 +212,12 @@ async fn bye_of_an_outbound_call_continues_the_credentials_of_its_invite() -> Te
                 .respond_success(response)
                 .await?;
 
+            let ack = recv(&mut requests, Method::ACK).await;
+            assert_eq!(
+                raw_values(&ack, Name::PROXY_AUTHORIZATION),
+                raw_values(&invite, Name::PROXY_AUTHORIZATION)
+            );
+
             let bye = recv(&mut requests, Method::BYE).await;
             assert_credentials(&bye, "nonce-1", 2);
             accept(&peer, bye).await?;

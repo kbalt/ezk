@@ -1,6 +1,5 @@
 use crate::auth::{AuthError, AuthenticatorError, RequestAuth, SharedAuthenticator};
 use crate::invite::{
-    create_ack,
     initiator::{Early, EarlyResponse, InviteInitiator, Response},
     session::InviteSession,
 };
@@ -198,9 +197,8 @@ impl<M: MediaBackend> OutboundCall<M> {
     /// If the call is already set up, but has not received a provisional response,
     /// the existing session will be terminated with a BYE request.
     pub async fn cancel(mut self) -> Result<(), AuthError<AuthenticatorError>> {
-        if let Some(mut completed) = self.unacknowledged.take() {
-            completed.session.terminate().await?;
-            return Ok(());
+        if let Some(completed) = self.unacknowledged.take() {
+            return completed.terminate().await;
         }
 
         if let Some(inner) = self.state.take() {
@@ -332,6 +330,9 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
 
     /// Terminate the completed call
     pub async fn terminate(mut self) -> Result<(), AuthError<AuthenticatorError>> {
+        let ack = self.initiator.create_ack(&self.session).await?;
+        self.initiator.acknowledge(&self.session, ack).await?;
+
         self.session.terminate().await?;
         Ok(())
     }
@@ -349,18 +350,14 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
         let remote_sdp = if let Some(remote_sdp) = remote_sdp {
             remote_sdp
         } else {
+            let ack = self.initiator.create_ack(&self.session).await?;
+            self.initiator.acknowledge(&self.session, ack).await?;
+
             self.session.terminate().await?;
             return Err(MakeCallCompletionError::MissingSdpInResponse);
         };
 
-        let invite = &self
-            .initiator
-            .transaction()
-            .expect("initiator isn't finished yet")
-            .request()
-            .msg;
-
-        let mut pending_ack = create_ack(&self.session.dialog, invite).await?;
+        let mut pending_ack = self.initiator.create_ack(&self.session).await?;
 
         if self.sent_sdp_offer {
             self.media
@@ -377,13 +374,9 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
             attach_sdp(&mut pending_ack.msg, &sdp_answer);
         }
 
-        self.session
-            .endpoint
-            .send_outgoing_request(&mut pending_ack)
-            .await
-            .map_err(sip_core::Error::Io)?;
-
-        self.initiator.set_acknowledge(&self.session, pending_ack);
+        self.initiator
+            .acknowledge(&self.session, pending_ack)
+            .await?;
 
         tokio::spawn(async move {
             while let Ok(event) = self.initiator.receive().await {
@@ -394,7 +387,11 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
                         tokio::spawn(early.cancel());
                     }
                     Response::Session(mut session, ..) => {
-                        let _ = session.terminate().await;
+                        if let Ok(ack) = self.initiator.create_ack(&session).await
+                            && self.initiator.acknowledge(&session, ack).await.is_ok()
+                        {
+                            let _ = session.terminate().await;
+                        }
                     }
                     Response::EarlyEvent => {}
                     Response::Finished => break,
