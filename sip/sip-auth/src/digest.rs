@@ -3,8 +3,8 @@ use bytesstr::BytesStr;
 use sha2::Digest;
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{
-    DigestAlgorithm, DigestAlgorithmValue, DigestAuthorization, DigestQopOption, DigestQopResponse,
-    DigestUsername, DigestWWWAuthenticate, WWWAuthenticate,
+    Authorization, DigestAlgorithm, DigestAlgorithmValue, DigestAuthorization, DigestQopOption,
+    DigestQopResponse, DigestUsername, DigestWWWAuthenticate, WWWAuthenticate,
 };
 use sip_types::print::{AppendCtx, PrintCtx, UriContext};
 use sip_types::{Headers, Name};
@@ -119,6 +119,13 @@ struct ChallengedRealm {
     challenges: Vec<DigestWWWAuthenticate>,
 }
 
+/// Digest credentials a request was sent with
+struct SentCredentials {
+    is_proxy: bool,
+    realm: BytesStr,
+    nonce: BytesStr,
+}
+
 /// Solved challenge of a realm, used to authorize every following request
 struct ResponseEntry {
     realm: BytesStr,
@@ -203,7 +210,7 @@ impl ClientAuthenticator for DigestAuthenticator {
 
     fn handle_rejection(
         &mut self,
-        _rejected_request: RequestParts<'_>,
+        rejected_request: RequestParts<'_>,
         reject_response: ResponseParts<'_>,
     ) -> Result<(), DigestError> {
         let mut challenged_realms = vec![];
@@ -215,6 +222,11 @@ impl ClientAuthenticator for DigestAuthenticator {
             return Err(DigestError::NoChallenges);
         }
 
+        let mut sent_credentials = vec![];
+
+        Self::read_credentials(false, rejected_request.headers, &mut sent_credentials)?;
+        Self::read_credentials(true, rejected_request.headers, &mut sent_credentials)?;
+
         let mut failed_realms: Vec<(BytesStr, DigestError)> = vec![];
 
         for challenged_realm in challenged_realms {
@@ -224,7 +236,8 @@ impl ClientAuthenticator for DigestAuthenticator {
                 challenges,
             } = challenged_realm;
 
-            if let Err(error) = self.handle_challenged_realm(is_proxy, challenges)
+            if let Err(error) =
+                self.handle_challenged_realm(is_proxy, challenges, &sent_credentials)
                 && !failed_realms.iter().any(|(failed, _)| failed == &realm)
             {
                 failed_realms.push((realm, error));
@@ -289,16 +302,50 @@ impl DigestAuthenticator {
         Ok(())
     }
 
+    /// Read the digest credentials of all authorization headers, other schemes are skipped
+    fn read_credentials(
+        is_proxy: bool,
+        headers: &Headers,
+        dst: &mut Vec<SentCredentials>,
+    ) -> Result<(), DigestError> {
+        let name = if is_proxy {
+            Name::PROXY_AUTHORIZATION
+        } else {
+            Name::AUTHORIZATION
+        };
+
+        let credentials = headers
+            .try_get::<Vec<Authorization>>(name)
+            .map(|val| val.map_err(DigestError::Header))
+            .transpose()?
+            .unwrap_or_default();
+
+        for credentials in credentials {
+            let Authorization::Digest(credentials) = credentials else {
+                continue;
+            };
+
+            dst.push(SentCredentials {
+                is_proxy,
+                realm: credentials.realm,
+                nonce: credentials.nonce,
+            });
+        }
+
+        Ok(())
+    }
+
     /// Answer the topmost supported challenge of a realm, unsupported ones are skipped
     fn handle_challenged_realm(
         &mut self,
         is_proxy: bool,
         challenges: Vec<DigestWWWAuthenticate>,
+        sent_credentials: &[SentCredentials],
     ) -> Result<(), DigestError> {
         let mut unsupported = None;
 
         for challenge in challenges {
-            match self.handle_challenge(is_proxy, challenge) {
+            match self.handle_challenge(is_proxy, challenge, sent_credentials) {
                 Err(
                     error @ (DigestError::UnsupportedAlgorithm(_) | DigestError::UnsupportedQop),
                 ) => {
@@ -315,27 +362,31 @@ impl DigestAuthenticator {
         &mut self,
         is_proxy: bool,
         challenge: DigestWWWAuthenticate,
+        sent_credentials: &[SentCredentials],
     ) -> Result<(), DigestError> {
+        let sent_with_nonce = sent_credentials.iter().any(|sent| {
+            sent.is_proxy == is_proxy
+                && sent.realm == challenge.realm
+                && sent.nonce == challenge.nonce
+        });
+
+        // A challenge with another nonce than the request was sent with is treated like
+        // stale=true, many servers change the nonce on every challenge without setting stale
+        if sent_with_nonce && !challenge.stale {
+            return Err(DigestError::RejectedCredentials);
+        }
+
         let previous = self.responses.iter().position(|response| {
             response.is_proxy == is_proxy && response.realm == challenge.realm
         });
 
-        let Some(i) = previous else {
-            let entry = self.handle_digest_challenge(challenge, is_proxy)?;
-            self.responses.push(entry);
-            return Ok(());
-        };
-
-        // A changed nonce is treated like stale=true, many servers change the nonce on every
-        // challenge without setting stale
-        let nonce_changed = self.responses[i].nonce != challenge.nonce;
-
-        if !challenge.stale && !nonce_changed {
-            return Err(DigestError::RejectedCredentials);
-        }
-
-        if nonce_changed {
-            self.responses[i] = self.handle_digest_challenge(challenge, is_proxy)?;
+        match previous {
+            Some(i) if self.responses[i].nonce == challenge.nonce => {}
+            Some(i) => self.responses[i] = self.handle_digest_challenge(challenge, is_proxy)?,
+            None => {
+                let entry = self.handle_digest_challenge(challenge, is_proxy)?;
+                self.responses.push(entry);
+            }
         }
 
         Ok(())
@@ -486,7 +537,6 @@ mod test {
     use super::*;
     use sip_types::{
         Headers, Method, Name, StatusCode,
-        header::typed::Authorization,
         msg::{RequestLine, StatusLine},
         uri::SipUri,
     };
@@ -518,18 +568,40 @@ mod test {
         }
     }
 
+    fn www_authenticate(challenge: DigestWWWAuthenticate) -> Headers {
+        let mut headers = Headers::new();
+        headers.insert_type(Name::WWW_AUTHENTICATE, &WWWAuthenticate::Digest(challenge));
+
+        headers
+    }
+
+    /// Reject a request that was sent without credentials
     fn reject(
         authenticator: &mut DigestAuthenticator,
         challenge: DigestWWWAuthenticate,
     ) -> Result<(), DigestError> {
-        let mut headers = Headers::new();
-        headers.insert_type(Name::WWW_AUTHENTICATE, &WWWAuthenticate::Digest(challenge));
-
-        reject_with_headers(authenticator, &headers)
+        reject_with_headers(authenticator, &www_authenticate(challenge))
     }
 
+    /// Reject a request that was sent without credentials
     fn reject_with_headers(
         authenticator: &mut DigestAuthenticator,
+        headers: &Headers,
+    ) -> Result<(), DigestError> {
+        reject_request_with_headers(authenticator, &Headers::new(), headers)
+    }
+
+    fn reject_request(
+        authenticator: &mut DigestAuthenticator,
+        request: &Headers,
+        challenge: DigestWWWAuthenticate,
+    ) -> Result<(), DigestError> {
+        reject_request_with_headers(authenticator, request, &www_authenticate(challenge))
+    }
+
+    fn reject_request_with_headers(
+        authenticator: &mut DigestAuthenticator,
+        request: &Headers,
         headers: &Headers,
     ) -> Result<(), DigestError> {
         let line = RequestLine {
@@ -540,7 +612,7 @@ mod test {
         authenticator.handle_rejection(
             RequestParts {
                 line: &line,
-                headers: &Headers::new(),
+                headers: request,
                 body: &[],
             },
             ResponseParts {
@@ -736,7 +808,7 @@ mod test {
         );
 
         // the registrar behind the proxy challenges with the same realm
-        reject(&mut authenticator, stale_challenge("u1", false)).unwrap();
+        reject_request(&mut authenticator, &request, stale_challenge("u1", false)).unwrap();
 
         let request =
             authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
@@ -763,7 +835,11 @@ mod test {
         );
 
         // a rejection by the registrar leaves the proxy credentials in place
-        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("u1", false)));
+        let (realm, cause) = failed_realm(reject_request(
+            &mut authenticator,
+            &request,
+            stale_challenge("u1", false),
+        ));
         assert_eq!(realm, "example.org");
         assert!(
             matches!(cause, DigestError::RejectedCredentials),
@@ -884,10 +960,15 @@ mod test {
         );
 
         reject_with_headers(&mut authenticator, &headers).unwrap();
-        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-        assert_eq!(response.nonce, "s1");
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(digest_response(&request, Name::AUTHORIZATION).nonce, "s1");
 
-        let (realm, cause) = failed_realm(reject_with_headers(&mut authenticator, &headers));
+        let (realm, cause) = failed_realm(reject_request_with_headers(
+            &mut authenticator,
+            &request,
+            &headers,
+        ));
         assert_eq!(realm, "example.org");
         assert!(
             matches!(cause, DigestError::RejectedCredentials),
@@ -960,9 +1041,14 @@ mod test {
         let mut authenticator = test_authenticator();
 
         reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
-        authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
 
-        let (realm, cause) = failed_realm(reject(&mut authenticator, stale_challenge("n1", false)));
+        let (realm, cause) = failed_realm(reject_request(
+            &mut authenticator,
+            &request,
+            stale_challenge("n1", false),
+        ));
         assert_eq!(realm, "example.org");
         assert!(
             matches!(cause, DigestError::RejectedCredentials),
@@ -971,16 +1057,176 @@ mod test {
     }
 
     #[test]
+    fn challenge_of_an_unsigned_request_is_not_a_rejection() {
+        let mut authenticator = test_authenticator();
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+
+        // a second request was sent before the challenge of the first one was answered
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "n1");
+        assert_eq!(response.qop_response.unwrap().nc, 1);
+    }
+
+    #[test]
+    fn unsigned_request_adopts_the_nonce_of_its_challenge() {
+        let mut authenticator = test_authenticator();
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        reject(&mut authenticator, stale_challenge("n2", false)).unwrap();
+
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "n2");
+        assert_eq!(response.qop_response.unwrap().nc, 1);
+    }
+
+    #[test]
+    fn request_signed_with_a_replaced_nonce_keeps_the_current_one() {
+        let mut authenticator = test_authenticator();
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(digest_response(&request, Name::AUTHORIZATION).nonce, "n1");
+
+        // another request is challenged with a new nonce while the first one is pending
+        reject(&mut authenticator, stale_challenge("n2", false)).unwrap();
+        let other = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let other_qop = other.qop_response.unwrap();
+        assert_eq!(other.nonce, "n2");
+        assert_eq!(other_qop.nc, 1);
+
+        reject_request(&mut authenticator, &request, stale_challenge("n2", false)).unwrap();
+        let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let retry_qop = retry.qop_response.unwrap();
+        assert_eq!(retry.nonce, "n2");
+        assert_eq!(retry_qop.nc, 2);
+        assert_eq!(retry_qop.cnonce, other_qop.cnonce);
+    }
+
+    #[test]
+    fn proxy_credentials_are_not_rejected_by_a_uas_challenge() {
+        let mut authenticator = test_authenticator();
+
+        let mut headers = Headers::new();
+        headers.insert_type(
+            Name::PROXY_AUTHENTICATE,
+            &WWWAuthenticate::Digest(stale_challenge("n1", false)),
+        );
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert!(!request.contains(&Name::AUTHORIZATION));
+
+        reject_request(&mut authenticator, &request, stale_challenge("n1", false)).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(digest_response(&request, Name::AUTHORIZATION).nonce, "n1");
+        assert_eq!(
+            digest_response(&request, Name::PROXY_AUTHORIZATION).nonce,
+            "n1"
+        );
+    }
+
+    #[test]
+    fn credentials_of_another_realm_are_not_rejected() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        let challenge = DigestWWWAuthenticate {
+            realm: "other.org".into(),
+            ..stale_challenge("n1", false)
+        };
+        reject_request(&mut authenticator, &request, challenge).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(request.get_raw(&Name::AUTHORIZATION).count(), 2);
+    }
+
+    #[test]
+    fn scheme_of_the_rejected_credentials_is_case_insensitive() {
+        let mut authenticator = test_authenticator();
+
+        let mut request = Headers::new();
+        request.insert(
+            Name::AUTHORIZATION,
+            r#"digest username="user123", realm="example.org", nonce="n1", uri="sip:example.org", response="00""#,
+        );
+
+        let (realm, cause) = failed_realm(reject_request(
+            &mut authenticator,
+            &request,
+            stale_challenge("n1", false),
+        ));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::RejectedCredentials),
+            "{cause:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_authorization_of_the_rejected_request_is_an_error() {
+        let mut authenticator = test_authenticator();
+
+        let mut request = Headers::new();
+        request.insert(Name::AUTHORIZATION, r#"Digest realm="example.org""#);
+
+        let result = reject_request(&mut authenticator, &request, stale_challenge("n1", false));
+        assert!(matches!(result, Err(DigestError::Header(_))), "{result:?}");
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        let mut request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        request.insert(Name::AUTHORIZATION, r#"Digest realm="other.org""#);
+
+        let result = reject_request(&mut authenticator, &request, stale_challenge("n2", false));
+        assert!(matches!(result, Err(DigestError::Header(_))), "{result:?}");
+    }
+
+    #[test]
+    fn authorization_of_other_schemes_is_ignored() {
+        let mut authenticator = test_authenticator();
+
+        let mut request = Headers::new();
+        request.insert(Name::AUTHORIZATION, "Bearer eyJhbGciOiJub25lIn0.e30.");
+        request.insert(
+            Name::PROXY_AUTHORIZATION,
+            "Basic dXNlcjEyMzpwYXNzd29yZDEyMw==",
+        );
+
+        reject_request(&mut authenticator, &request, stale_challenge("n1", false)).unwrap();
+
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "n1");
+    }
+
+    #[test]
     fn stale_challenge_is_answered_again() {
         let mut authenticator = test_authenticator();
 
         reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
-        let first = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let first = digest_response(&request, Name::AUTHORIZATION);
         let first_qop = first.qop_response.unwrap();
 
         // same nonce with stale=true continues the nonce count
-        reject(&mut authenticator, stale_challenge("n1", true)).unwrap();
-        let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        reject_request(&mut authenticator, &request, stale_challenge("n1", true)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let retry = digest_response(&request, Name::AUTHORIZATION);
         assert_eq!(retry.nonce, "n1");
         let retry_qop = retry.qop_response.unwrap();
         assert_eq!(retry_qop.nc, 2);
@@ -997,7 +1243,7 @@ mod test {
         );
 
         // a changed nonce without stale=true is answered with the new nonce
-        reject(&mut authenticator, stale_challenge("n2", false)).unwrap();
+        reject_request(&mut authenticator, &request, stale_challenge("n2", false)).unwrap();
         let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         assert_eq!(retry.nonce, "n2");
         assert_eq!(retry.qop_response.unwrap().nc, 1);
