@@ -195,7 +195,7 @@ async fn establish_call() -> TestResult<(InviteSession, Peer)> {
         );
         let invite = initiator.create_invite();
         initiator.send_invite(invite).await?;
-        let (session, response) = loop {
+        let (session, _) = loop {
             match initiator.receive().await? {
                 Response::Session(session, response) => break (session, response),
                 Response::Provisional(_) => continue,
@@ -207,7 +207,7 @@ async fn establish_call() -> TestResult<(InviteSession, Peer)> {
             .expect("INVITE was sent")
             .request()
             .msg;
-        let mut ack = create_ack(&session.dialog, invite, response.base_headers.cseq.cseq).await?;
+        let mut ack = create_ack(&session.dialog, invite).await?;
         local.send_outgoing_request(&mut ack).await?;
         Ok::<_, sip_core::Error>(session)
     };

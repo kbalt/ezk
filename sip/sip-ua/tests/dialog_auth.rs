@@ -602,13 +602,13 @@ async fn call_and_challenge_the_bye(
     invite.headers.insert(Name::CONTENT_TYPE, "application/sdp");
     invite.body = SDP.into();
     initiator.send_invite(invite).await?;
-    let (session, response) = receive_session(&mut initiator).await?;
+    let (session, _) = receive_session(&mut initiator).await?;
     let invite = &initiator
         .transaction()
         .expect("INVITE was sent")
         .request()
         .msg;
-    let mut ack = create_ack(&session.dialog, invite, response.base_headers.cseq.cseq).await?;
+    let mut ack = create_ack(&session.dialog, invite).await?;
     peer.send_outgoing_request(&mut ack).await?;
 
     let bye = recv(requests, Method::BYE).await;
@@ -658,13 +658,13 @@ async fn establish_call(authenticator: SharedAuthenticator) -> TestResult<(Invit
         initiator.set_authenticator(authenticator);
         let invite = initiator.create_invite();
         initiator.send_invite(invite).await?;
-        let (session, response) = receive_session(&mut initiator).await?;
+        let (session, _) = receive_session(&mut initiator).await?;
         let invite = &initiator
             .transaction()
             .expect("INVITE was sent")
             .request()
             .msg;
-        let mut ack = create_ack(&session.dialog, invite, response.base_headers.cseq.cseq).await?;
+        let mut ack = create_ack(&session.dialog, invite).await?;
         local.send_outgoing_request(&mut ack).await?;
         Ok::<_, sip_core::Error>(session)
     };

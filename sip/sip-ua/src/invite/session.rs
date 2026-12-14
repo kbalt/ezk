@@ -253,12 +253,8 @@ impl InviteSession {
                         let ack = if let Some(ack) = &mut ack {
                             ack
                         } else {
-                            let ack_req = super::create_ack(
-                                &self.dialog,
-                                &transaction.request().msg,
-                                response.base_headers.cseq.cseq,
-                            )
-                            .await?;
+                            let ack_req =
+                                super::create_ack(&self.dialog, &transaction.request().msg).await?;
 
                             ack.insert(ack_req)
                         };

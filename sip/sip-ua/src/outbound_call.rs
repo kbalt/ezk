@@ -360,12 +360,7 @@ impl<M: MediaBackend> UnacknowledgedCall<M> {
             .request()
             .msg;
 
-        let mut pending_ack = create_ack(
-            &self.session.dialog,
-            invite,
-            self.final_response.base_headers.cseq.cseq,
-        )
-        .await?;
+        let mut pending_ack = create_ack(&self.session.dialog, invite).await?;
 
         if self.sent_sdp_offer {
             self.media

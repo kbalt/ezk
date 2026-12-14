@@ -347,16 +347,9 @@ impl InviteUsage {
 }
 
 /// Create the ACK of a 2xx response to `invite`
-pub async fn create_ack(
-    dialog: &Dialog,
-    invite: &Request,
-    cseq_num: u32,
-) -> Result<OutgoingRequest> {
-    let mut ack = dialog.create_request(Method::ACK, None);
-
-    // Set CSeq
-    ack.headers
-        .edit_named(|cseq: &mut CSeq| cseq.cseq = cseq_num)?;
+pub async fn create_ack(dialog: &Dialog, invite: &Request) -> Result<OutgoingRequest> {
+    let cseq = invite.headers.get_named::<CSeq>()?;
+    let mut ack = dialog.create_request(Method::ACK, Some(cseq.cseq));
 
     // https://www.rfc-editor.org/rfc/rfc3261.html#section-13.2.2.4
     for name in [Name::AUTHORIZATION, Name::PROXY_AUTHORIZATION] {
