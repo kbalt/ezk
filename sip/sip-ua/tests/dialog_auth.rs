@@ -433,6 +433,69 @@ async fn bye_of_an_inbound_call_is_sent_again_with_credentials() -> TestResult {
     .await?
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn bye_challenged_for_two_realms_is_sent_again_for_the_known_realm() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+
+        let peer_side = async {
+            let bye = peer.recv(Method::BYE).await;
+            let realms = [("other.org", "nonce-0"), (REALM, "nonce-1")];
+            reject_realms(&peer.endpoint, bye, &realms).await?;
+
+            let bye = peer.recv(Method::BYE).await;
+            assert_credentials(&bye, "nonce-1", 1);
+            accept(&peer.endpoint, bye).await
+        };
+
+        let (result, peer_result) = tokio::join!(session.terminate(), peer_side);
+        peer_result?;
+        assert_eq!(
+            result?.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bye_challenged_again_by_the_skipped_realm_fails() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+
+        let peer_side = async {
+            let bye = peer.recv(Method::BYE).await;
+            let realms = [(REALM, "nonce-1"), ("other.org", "nonce-2")];
+            reject_realms(&peer.endpoint, bye, &realms).await?;
+
+            let bye = peer.recv(Method::BYE).await;
+            assert_credentials(&bye, "nonce-1", 1);
+            reject_realms(&peer.endpoint, bye, &[("other.org", "nonce-3")]).await
+        };
+
+        let (result, peer_result) = tokio::join!(session.terminate(), peer_side);
+        peer_result?;
+
+        let Err(AuthError::Auth(error)) = &result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            matches!(
+                error.0.downcast_ref::<DigestError>(),
+                Some(DigestError::FailedToAuthenticate(failed))
+                    if matches!(failed.as_slice(), [(realm, DigestError::MissingCredentials)] if realm == "other.org")
+            ),
+            "{error:?}"
+        );
+        assert!(peer.requests.try_recv().is_err());
+        Ok(())
+    })
+    .await?
+}
+
 fn challenge(nonce: &str) -> String {
     format!("Digest realm=\"{REALM}\", nonce=\"{nonce}\", algorithm=MD5, qop=\"auth\"")
 }
@@ -475,6 +538,27 @@ async fn reject_with(
             .await?;
     }
 
+    Ok(())
+}
+
+/// Rejects `request` with a 407 challenging the credentials for every `(realm, nonce)`
+async fn reject_realms(
+    endpoint: &Endpoint,
+    mut request: IncomingRequest,
+    realms: &[(&str, &str)],
+) -> TestResult {
+    let mut response =
+        endpoint.create_response(&request, StatusCode::PROXY_AUTHENTICATION_REQUIRED, None);
+    for (realm, nonce) in realms {
+        response.msg.headers.insert(
+            Name::PROXY_AUTHENTICATE,
+            format!("Digest realm=\"{realm}\", nonce=\"{nonce}\", algorithm=MD5, qop=\"auth\""),
+        );
+    }
+    endpoint
+        .create_server_tsx(&mut request)
+        .respond(response)
+        .await?;
     Ok(())
 }
 

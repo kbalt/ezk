@@ -28,6 +28,16 @@ pub enum DigestError {
     Header(HeaderError),
 }
 
+impl DigestError {
+    /// Errors of a realm that cannot be answered
+    fn is_skippable(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCredentials | Self::UnsupportedAlgorithm(_) | Self::UnsupportedQop
+        )
+    }
+}
+
 fn format_failed_realms(failed: &[(BytesStr, DigestError)]) -> String {
     failed
         .iter()
@@ -227,6 +237,8 @@ impl ClientAuthenticator for DigestAuthenticator {
         Self::read_credentials(false, rejected_request.headers, &mut sent_credentials)?;
         Self::read_credentials(true, rejected_request.headers, &mut sent_credentials)?;
 
+        let mut answered = false;
+        let mut must_fail = false;
         let mut failed_realms: Vec<(BytesStr, DigestError)> = vec![];
 
         for challenged_realm in challenged_realms {
@@ -236,15 +248,34 @@ impl ClientAuthenticator for DigestAuthenticator {
                 challenges,
             } = challenged_realm;
 
-            if let Err(error) =
-                self.handle_challenged_realm(is_proxy, challenges, &sent_credentials)
-                && !failed_realms.iter().any(|(failed, _)| failed == &realm)
-            {
-                failed_realms.push((realm, error));
+            match self.handle_challenged_realm(is_proxy, challenges, &sent_credentials) {
+                Ok(()) => answered = true,
+                Err(error) => {
+                    // A realm that cannot be answered is skipped if another realm is answered
+                    // https://www.rfc-editor.org/rfc/rfc8760.html#section-2.4
+                    let skippable = error.is_skippable();
+                    must_fail |= !skippable;
+
+                    // The stored response of a skipped realm is for a nonce the server replaced
+                    if skippable {
+                        self.responses.retain(|response| {
+                            response.is_proxy != is_proxy || response.realm != realm
+                        });
+                    }
+
+                    match failed_realms
+                        .iter_mut()
+                        .find(|(failed, _)| failed == &realm)
+                    {
+                        Some((_, listed)) if listed.is_skippable() && !skippable => *listed = error,
+                        Some(_) => {}
+                        None => failed_realms.push((realm, error)),
+                    }
+                }
             }
         }
 
-        if !failed_realms.is_empty() {
+        if must_fail || !answered {
             return Err(DigestError::FailedToAuthenticate(failed_realms));
         }
 
@@ -1458,6 +1489,402 @@ mod test {
         match result {
             Err(DigestError::UnsupportedAlgorithm(algorithm)) => assert_eq!(algorithm, "MD5-sess"),
             _ => panic!("expected unsupported algorithm"),
+        }
+    }
+
+    fn realm_challenge(realm: &str, nonce: &str) -> DigestWWWAuthenticate {
+        DigestWWWAuthenticate {
+            realm: realm.into(),
+            ..stale_challenge(nonce, false)
+        }
+    }
+
+    /// Headers holding every challenge under its header name
+    fn challenges(challenges: &[(Name, DigestWWWAuthenticate)]) -> Headers {
+        let mut headers = Headers::new();
+        for (name, challenge) in challenges {
+            headers.insert_type(name.clone(), &WWWAuthenticate::Digest(challenge.clone()));
+        }
+        headers
+    }
+
+    /// Realms of the digest credentials in the `name` headers
+    fn credential_realms(headers: &Headers, name: Name) -> Vec<BytesStr> {
+        headers
+            .try_get::<Vec<Authorization>>(name)
+            .map(Result::unwrap)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|credentials| match credentials {
+                Authorization::Digest(credentials) => credentials.realm,
+                _ => panic!("expected digest"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn realm_without_credentials_is_skipped_if_another_realm_is_answered() {
+        let known = (Name::WWW_AUTHENTICATE, stale_challenge("a1", false));
+        let unknown = (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1"));
+
+        for headers in [
+            challenges(&[known.clone(), unknown.clone()]),
+            challenges(&[unknown, known]),
+        ] {
+            let mut authenticator = test_authenticator();
+            reject_with_headers(&mut authenticator, &headers).unwrap();
+
+            let request =
+                authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+            assert_eq!(
+                credential_realms(&request, Name::AUTHORIZATION),
+                ["example.org"]
+            );
+            assert!(!request.contains(&Name::PROXY_AUTHORIZATION));
+        }
+    }
+
+    #[test]
+    fn proxy_realm_without_credentials_is_skipped_if_a_uas_realm_is_answered() {
+        let mut authenticator = test_authenticator();
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (Name::PROXY_AUTHENTICATE, realm_challenge("other.org", "b1")),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(
+            credential_realms(&request, Name::AUTHORIZATION),
+            ["example.org"]
+        );
+        assert!(!request.contains(&Name::PROXY_AUTHORIZATION));
+    }
+
+    #[test]
+    fn response_without_an_answerable_realm_fails_with_every_realm() {
+        let mut authenticator = test_authenticator();
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1")),
+            (Name::PROXY_AUTHENTICATE, realm_challenge("third.org", "c1")),
+        ]);
+        let failed = failed_realms(reject_with_headers(&mut authenticator, &headers));
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    (other, DigestError::MissingCredentials),
+                    (third, DigestError::MissingCredentials)
+                ] if other == "other.org" && third == "third.org"
+            ),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_realm_that_challenges_again_fails() {
+        let mut authenticator = test_authenticator();
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1")),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        // the realm with credentials accepted them, the other one challenges again
+        let headers = challenges(&[(Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b2"))]);
+        let (realm, cause) = failed_realm(reject_request_with_headers(
+            &mut authenticator,
+            &request,
+            &headers,
+        ));
+        assert_eq!(realm, "other.org");
+        assert!(
+            matches!(cause, DigestError::MissingCredentials),
+            "{cause:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_realm_does_not_hide_rejected_credentials() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("third.org", DigestUser::new("user789", "password789"));
+
+        reject(&mut authenticator, stale_challenge("a1", false)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1")),
+            (Name::WWW_AUTHENTICATE, realm_challenge("third.org", "c1")),
+        ]);
+        let failed = failed_realms(reject_request_with_headers(
+            &mut authenticator,
+            &request,
+            &headers,
+        ));
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    (example, DigestError::RejectedCredentials),
+                    (other, DigestError::MissingCredentials)
+                ] if example == "example.org" && other == "other.org"
+            ),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn rejected_credentials_fail_even_if_another_realm_is_answered() {
+        let rejected = (Name::WWW_AUTHENTICATE, stale_challenge("a1", false));
+        let answered = (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1"));
+
+        for headers in [
+            challenges(&[rejected.clone(), answered.clone()]),
+            challenges(&[answered, rejected]),
+        ] {
+            let mut authenticator = test_authenticator();
+            authenticator
+                .credentials
+                .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+            reject(&mut authenticator, stale_challenge("a1", false)).unwrap();
+            let request =
+                authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+            let (realm, cause) = failed_realm(reject_request_with_headers(
+                &mut authenticator,
+                &request,
+                &headers,
+            ));
+            assert_eq!(realm, "example.org");
+            assert!(
+                matches!(cause, DigestError::RejectedCredentials),
+                "{cause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn realm_with_an_unsupported_algorithm_is_skipped_if_another_realm_is_answered() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+        authenticator.reject_md5 = true;
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (
+                Name::WWW_AUTHENTICATE,
+                DigestWWWAuthenticate {
+                    realm: "other.org".into(),
+                    nonce: "b1".into(),
+                    ..challenge(DigestAlgorithmValue::SHA256, vec![DigestQopOption::Auth])
+                },
+            ),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(
+            credential_realms(&request, Name::AUTHORIZATION),
+            ["other.org"]
+        );
+    }
+
+    #[test]
+    fn realm_with_an_unsupported_qop_is_skipped_if_another_realm_is_answered() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (
+                Name::WWW_AUTHENTICATE,
+                DigestWWWAuthenticate {
+                    realm: "other.org".into(),
+                    nonce: "b1".into(),
+                    ..challenge(
+                        DigestAlgorithmValue::MD5,
+                        vec![DigestQopOption::Other("auth-conf".into())],
+                    )
+                },
+            ),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(
+            credential_realms(&request, Name::AUTHORIZATION),
+            ["example.org"]
+        );
+    }
+
+    #[test]
+    fn proxy_challenge_is_answered_if_the_uas_challenge_of_the_same_realm_is_skipped() {
+        let mut authenticator = test_authenticator();
+
+        let headers = challenges(&[
+            (
+                Name::WWW_AUTHENTICATE,
+                DigestWWWAuthenticate {
+                    nonce: "x1".into(),
+                    ..challenge(DigestAlgorithmValue::Other("SHA-3".into()), vec![])
+                },
+            ),
+            (Name::PROXY_AUTHENTICATE, stale_challenge("p1", false)),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert!(!request.contains(&Name::AUTHORIZATION));
+        assert_eq!(
+            credential_realms(&request, Name::PROXY_AUTHORIZATION),
+            ["example.org"]
+        );
+    }
+
+    #[test]
+    fn default_credentials_answer_every_realm() {
+        let mut credentials = DigestCredentials::new();
+        credentials.add_for_realm("example.org", DigestUser::new("user123", "password123"));
+        credentials.set_default(DigestUser::new("default", "password"));
+        let mut authenticator = DigestAuthenticator::new(credentials);
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1")),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        let usernames: Vec<_> = request
+            .get::<Vec<Authorization>>(Name::AUTHORIZATION)
+            .unwrap()
+            .into_iter()
+            .map(|credentials| match credentials {
+                Authorization::Digest(credentials) => (credentials.realm, credentials.username),
+                _ => panic!("expected digest"),
+            })
+            .collect();
+        assert!(
+            matches!(
+                usernames.as_slice(),
+                [
+                    (example, DigestUsername::Username(user123)),
+                    (other, DigestUsername::Username(default))
+                ] if example == "example.org" && user123 == "user123" && other == "other.org" && default == "default"
+            ),
+            "{usernames:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_challenge_fails_the_whole_response() {
+        let mut authenticator = test_authenticator();
+
+        let mut headers = www_authenticate(stale_challenge("a1", false));
+        headers.insert(Name::WWW_AUTHENTICATE, r#"Digest realm="other.org""#);
+
+        let result = reject_with_headers(&mut authenticator, &headers);
+        assert!(matches!(result, Err(DigestError::Header(_))), "{result:?}");
+    }
+
+    #[test]
+    fn credentials_of_a_skipped_realm_are_not_sent_again() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "b1")),
+            (Name::PROXY_AUTHENTICATE, realm_challenge("other.org", "p1")),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        // other.org replaces its UAS nonce with a challenge that cannot be answered
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("a2", false)),
+            (
+                Name::WWW_AUTHENTICATE,
+                DigestWWWAuthenticate {
+                    realm: "other.org".into(),
+                    nonce: "b2".into(),
+                    ..challenge(DigestAlgorithmValue::Other("SHA-3".into()), vec![])
+                },
+            ),
+        ]);
+        reject_request_with_headers(&mut authenticator, &request, &headers).unwrap();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(
+            credential_realms(&request, Name::AUTHORIZATION),
+            ["example.org"]
+        );
+        assert_eq!(digest_response(&request, Name::AUTHORIZATION).nonce, "a2");
+        assert_eq!(
+            digest_response(&request, Name::PROXY_AUTHORIZATION).nonce,
+            "p1"
+        );
+    }
+
+    #[test]
+    fn rejection_is_reported_over_a_skipped_challenge_of_the_same_realm() {
+        for (rejected, skipped) in [
+            (Name::PROXY_AUTHENTICATE, Name::WWW_AUTHENTICATE),
+            (Name::WWW_AUTHENTICATE, Name::PROXY_AUTHENTICATE),
+        ] {
+            let mut authenticator = test_authenticator();
+            authenticator
+                .credentials
+                .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+            let headers = challenges(&[(rejected.clone(), realm_challenge("other.org", "p1"))]);
+            reject_with_headers(&mut authenticator, &headers).unwrap();
+            let request =
+                authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+            let unsupported = DigestWWWAuthenticate {
+                realm: "other.org".into(),
+                nonce: "x1".into(),
+                ..challenge(DigestAlgorithmValue::Other("SHA-3".into()), vec![])
+            };
+            let headers = challenges(&[
+                (Name::WWW_AUTHENTICATE, stale_challenge("a1", false)),
+                (skipped, unsupported),
+                (rejected, realm_challenge("other.org", "p1")),
+            ]);
+            let (realm, cause) = failed_realm(reject_request_with_headers(
+                &mut authenticator,
+                &request,
+                &headers,
+            ));
+            assert_eq!(realm, "other.org");
+            assert!(
+                matches!(cause, DigestError::RejectedCredentials),
+                "{cause:?}"
+            );
         }
     }
 }
