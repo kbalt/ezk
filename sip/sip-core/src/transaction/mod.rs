@@ -44,6 +44,7 @@ pub(crate) struct Transactions {
 }
 
 impl Transactions {
+    #[expect(clippy::result_large_err)]
     pub(crate) fn get_handler<'a: 'k, 'k>(
         &'a self,
         endoint: &Endpoint,

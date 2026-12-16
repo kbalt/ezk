@@ -367,7 +367,7 @@ pub async fn create_ack(dialog: &Dialog, invite: &Request) -> Result<OutgoingReq
 
     // Create temporary transaction key to create Via, but never register it
     // as we don't need to receive responses
-    let tsx_key = TsxKey::client(&Method::ACK);
+    let tsx_key = TsxKey::client(&Method::ACK, &ack.parts.transport);
     let via = dialog.endpoint.create_via(
         // wrap
         &ack.parts.transport,

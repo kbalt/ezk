@@ -324,7 +324,11 @@ impl Endpoint {
             add_received_rport(&mut base_headers.via[0], message.tp_info.source);
         }
 
-        let tsx_key = match TsxKey::from_message_parts(&message.line, &base_headers) {
+        let tsx_key = match TsxKey::from_message_parts(
+            &message.line,
+            &base_headers,
+            &message.tp_info.transport,
+        ) {
             Ok(tsx_key) => tsx_key,
             Err(e) => {
                 log::warn!("Failed to get tsx key for incoming message, {e}");

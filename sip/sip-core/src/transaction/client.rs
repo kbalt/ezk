@@ -51,7 +51,8 @@ impl ClientTsx {
 
         let mut request = endpoint.create_outgoing(request, target).await?;
 
-        let registration = TsxRegistration::create(endpoint, TsxKey::client(&method));
+        let registration =
+            TsxRegistration::create(endpoint, TsxKey::client(&method, &request.parts.transport));
 
         let via = registration.endpoint.create_via(
             &request.parts.transport,

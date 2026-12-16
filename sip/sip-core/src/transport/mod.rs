@@ -65,6 +65,13 @@ impl TpHandle {
         }
     }
 
+    pub fn is_tls(&self) -> bool {
+        match &self.transport {
+            Transport::Udp(..) => false,
+            Transport::Connection(connection) => connection.is_tls(),
+        }
+    }
+
     pub(crate) fn is_reliable(&self) -> bool {
         !self.is_udp()
     }

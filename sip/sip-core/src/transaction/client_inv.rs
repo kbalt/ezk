@@ -68,7 +68,10 @@ impl ClientInvTsx {
 
         let mut request = endpoint.create_outgoing(request, target).await?;
 
-        let registration = TsxRegistration::create(endpoint, TsxKey::client(&Method::INVITE));
+        let registration = TsxRegistration::create(
+            endpoint,
+            TsxKey::client(&Method::INVITE, &request.parts.transport),
+        );
 
         let via = registration.endpoint.create_via(
             &request.parts.transport,
@@ -118,8 +121,11 @@ impl ClientInvTsx {
 
         let cancel = create_cancel(&self.request)?;
 
-        let tsx_key =
-            TsxKey::client_with_branch(registration.tsx_key.branch().clone(), &Method::CANCEL);
+        let tsx_key = TsxKey::client_with_branch(
+            registration.tsx_key.branch().clone(),
+            &Method::CANCEL,
+            &cancel.parts.transport,
+        );
         let cancel_registration = TsxRegistration::create(registration.endpoint.clone(), tsx_key);
 
         let mut transaction = ClientTsx::send_registered(cancel_registration, cancel).await?;
