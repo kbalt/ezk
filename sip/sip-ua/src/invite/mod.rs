@@ -1,5 +1,4 @@
 use crate::dialog::{Dialog, Usage};
-use acceptor::CancellableKey;
 use parking_lot as pl;
 use prack::AwaitedPrack;
 use session::UsageEvent;
@@ -122,7 +121,7 @@ impl InviteSessionState {
 
 #[derive(Default)]
 pub struct InviteLayer {
-    cancellables: pl::Mutex<HashMap<CancellableKey, Arc<Inner>>>,
+    cancellables: pl::Mutex<HashMap<TsxKey, Arc<Inner>>>,
 }
 
 #[async_trait::async_trait]
@@ -160,16 +159,10 @@ impl InviteLayer {
         endpoint: &Endpoint,
         cancel: MayTake<'_, IncomingRequest>,
     ) -> Result<()> {
-        let inner = {
-            let branch = cancel.tsx_key.branch();
-
-            let mut running = self.cancellables.lock();
-
-            running.remove(&CancellableKey {
-                cseq: cancel.base_headers.cseq.cseq,
-                branch: branch.clone(),
-            })
-        };
+        let inner = self
+            .cancellables
+            .lock()
+            .remove(&cancel.tsx_key.with_method(&Method::INVITE));
 
         // Check if the any matching has been found
         // Transaction found and in progress: respond 200 to cancel and 487 to INVITE

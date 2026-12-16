@@ -13,6 +13,8 @@ use sip_types::{Method, header::typed::Contact};
 use std::{convert::Infallible, fmt, net::SocketAddr, time::Duration};
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
+pub(crate) mod tls;
+
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(crate) const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
@@ -143,25 +145,7 @@ impl Peer {
         sdp: Option<&str>,
         headers: &[(&str, &str)],
     ) {
-        let mut response = format!("SIP/2.0 {status}\r\n");
-        for name in ["Via", "From", "Call-ID", "CSeq"] {
-            response.push_str(&format!("{name}: {}\r\n", header(request, name)));
-        }
-        for (name, value) in headers {
-            response.push_str(&format!("{name}: {value}\r\n"));
-        }
-
-        if let Some(to_tag) = to_tag {
-            response.push_str(&format!("To: {};tag={to_tag}\r\n", header(request, "To")));
-        } else {
-            response.push_str(&format!("To: {}\r\n", header(request, "To")));
-        }
-
-        let body = sdp.unwrap_or_default();
-        if sdp.is_some() {
-            response.push_str("Content-Type: application/sdp\r\n");
-        }
-        response.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        let response = response(request, status, to_tag, sdp, headers);
 
         self.socket
             .send_to(response.as_bytes(), self.client.unwrap())
@@ -184,6 +168,77 @@ impl Peer {
         assert_eq!(header(bye, "Call-ID"), header(invite, "Call-ID"));
         assert_eq!(tag(header(bye, "To")), Some(to_tag));
     }
+}
+
+/// Response to `request` with the additional `headers`, a `to_tag` adds the tag
+pub(crate) fn response(
+    request: &str,
+    status: &str,
+    to_tag: Option<&str>,
+    sdp: Option<&str>,
+    headers: &[(&str, &str)],
+) -> String {
+    let mut response = format!("SIP/2.0 {status}\r\n");
+    for name in ["Via", "From", "Call-ID", "CSeq"] {
+        response.push_str(&format!("{name}: {}\r\n", header(request, name)));
+    }
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+
+    if let Some(to_tag) = to_tag {
+        response.push_str(&format!("To: {};tag={to_tag}\r\n", header(request, "To")));
+    } else {
+        response.push_str(&format!("To: {}\r\n", header(request, "To")));
+    }
+
+    let body = sdp.unwrap_or_default();
+    if sdp.is_some() {
+        response.push_str("Content-Type: application/sdp\r\n");
+    }
+    response.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    response
+}
+
+/// INVITE without body from the peer at `via` to `request_uri`
+pub(crate) fn peer_invite(request_uri: &str, via: &str, contact: &str, call_id: &str) -> String {
+    format!(
+        "INVITE {request_uri} SIP/2.0\r\n\
+         Via: {via}\r\n\
+         Max-Forwards: 70\r\n\
+         From: <sip:alice@example.org>;tag=alice\r\n\
+         To: <sip:bob@example.org>\r\n\
+         Call-ID: {call_id}\r\n\
+         CSeq: 1 INVITE\r\n\
+         Contact: {contact}\r\n\
+         Content-Length: 0\r\n\r\n"
+    )
+}
+
+/// `method` request of the peer sent from `via` with the CSeq number of `invite`, `response` to the INVITE
+/// provides the To header
+pub(crate) fn peer_invite_request(invite: &str, response: &str, method: &str, via: &str) -> String {
+    format!(
+        "{method} {} SIP/2.0\r\n\
+         Via: {via}\r\n\
+         Max-Forwards: 70\r\n\
+         From: {}\r\n\
+         To: {}\r\n\
+         Call-ID: {}\r\n\
+         CSeq: 1 {method}\r\n\
+         Content-Length: 0\r\n\r\n",
+        uri(invite),
+        header(invite, "From"),
+        header(response, "To"),
+        header(invite, "Call-ID"),
+    )
+}
+
+/// Receive the next message on `socket`
+pub(crate) async fn recv_udp(socket: &UdpSocket) -> String {
+    let mut buffer = [0; 8192];
+    let (length, _) = socket.recv_from(&mut buffer).await.unwrap();
+    String::from_utf8(buffer[..length].to_vec()).unwrap()
 }
 
 /// Values of all `name` rows of a message

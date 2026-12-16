@@ -11,12 +11,13 @@ use ezk_sip_ua::{
     },
 };
 use raw_peer::{
-    CaptureInvites, Peer, SDP, TestResult, branch, cseq, endpoint, header, headers, make_call, uri,
+    CaptureInvites, Peer, SDP, TestResult, branch, cseq, endpoint, header, headers, make_call,
+    peer_invite, peer_invite_request, recv_udp, uri,
 };
 use sip_core::Endpoint;
 use sip_types::{StatusCode, header::typed::Contact, uri::NameAddr};
-use std::time::Duration;
-use tokio::{sync::mpsc, time::timeout};
+use std::{collections::HashMap, time::Duration};
+use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancel_matches_the_invite() -> TestResult {
@@ -220,6 +221,73 @@ async fn ringing_ezk_uas_is_cancelled() -> TestResult {
 
         tokio::try_join!(uas_side, uac_side)?;
         Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_from_another_sent_by_does_not_cancel_the_invite() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (sender, mut invites) = mpsc::unbounded_channel();
+        let mut builder = Endpoint::builder();
+        builder.add_layer(CaptureInvites(sender));
+        builder.add_layer(DialogLayer::default());
+        builder.add_layer(InviteLayer::default());
+        let addr = builder.bind_udp("127.0.0.1:0".parse()?).await?.bound();
+        let uas = builder.build();
+        let target = format!("sip:bob@{addr}");
+        let caller = UdpSocket::bind("127.0.0.1:0").await?;
+        let attacker = UdpSocket::bind("127.0.0.1:0").await?;
+
+        let peer_side = async {
+            let via = |socket: &UdpSocket| {
+                format!(
+                    "SIP/2.0/UDP {};branch=z9hG4bK-invite",
+                    socket.local_addr().unwrap()
+                )
+            };
+            let contact = format!("<sip:alice@{}>", caller.local_addr().unwrap());
+            let invite = peer_invite(&target, &via(&caller), &contact, "another-sent-by");
+            caller.send_to(invite.as_bytes(), addr).await.unwrap();
+            let ringing = recv_udp(&caller).await;
+            assert!(ringing.starts_with("SIP/2.0 180 "), "{ringing}");
+
+            let forged = peer_invite_request(&invite, &invite, "CANCEL", &via(&attacker));
+            attacker.send_to(forged.as_bytes(), addr).await.unwrap();
+            let rejection = recv_udp(&attacker).await;
+            assert!(rejection.starts_with("SIP/2.0 481 "), "{rejection}");
+
+            let cancel = peer_invite_request(&invite, &invite, "CANCEL", &via(&caller));
+            caller.send_to(cancel.as_bytes(), addr).await.unwrap();
+
+            let mut responses = HashMap::new();
+            while responses.len() < 2 {
+                let response = recv_udp(&caller).await;
+                responses.insert(header(&response, "CSeq").to_owned(), response);
+            }
+            assert!(responses["1 CANCEL"].starts_with("SIP/2.0 200 "));
+            assert!(responses["1 INVITE"].starts_with("SIP/2.0 487 "));
+
+            let terminated = &responses["1 INVITE"];
+            let ack = peer_invite_request(&invite, terminated, "ACK", &via(&caller));
+            caller.send_to(ack.as_bytes(), addr).await.unwrap();
+        };
+
+        let uas_side = async {
+            let invite = invites.recv().await.expect("endpoint dropped");
+            let contact = Contact::new(NameAddr::uri(target.parse()?));
+            let dialog = Dialog::new_server(uas.clone(), &invite, contact)?;
+            let mut acceptor = InviteAcceptor::new(dialog, invite);
+
+            let ringing = acceptor.create_response(StatusCode::RINGING, None).await?;
+            acceptor.respond_provisional(ringing).await?;
+
+            acceptor.cancelled().await;
+            TestResult::Ok(())
+        };
+
+        let (result, ()) = tokio::join!(uas_side, peer_side);
+        result
     })
     .await?
 }

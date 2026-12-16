@@ -1,4 +1,4 @@
-use super::{Dialog, DialogLayer};
+use super::{Dialog, DialogLayer, DialogSecurity};
 use crate::auth::SharedAuthenticator;
 use crate::dialog::layer::DialogEntry;
 use crate::util::{random_sequence_number, random_string};
@@ -24,7 +24,6 @@ pub struct ClientDialogBuilder {
     pub local_contact: Contact,
     pub call_id: CallID,
     pub target: SipUri,
-    pub secure: bool,
     pub target_tp_info: TargetTransportInfo,
     pub authenticator: SharedAuthenticator,
 }
@@ -43,7 +42,6 @@ impl ClientDialogBuilder {
             peer_fromto: FromTo::new(NameAddr::uri(target.clone()), None),
             local_contact,
             call_id: CallID(random_string()),
-            secure: target.sips,
             target,
             target_tp_info: TargetTransportInfo::default(),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),
@@ -87,21 +85,31 @@ impl ClientDialogBuilder {
     ) -> Result<Dialog, HeaderError> {
         assert!(response.base_headers.to.tag.is_some());
 
+        let sent_over_tls = self
+            .target_tp_info
+            .transport
+            .as_ref()
+            .is_some_and(|(transport, _)| transport.is_tls());
+        let security = DialogSecurity::new(sent_over_tls, &self.target);
+
+        let peer_contact = response.headers.get_named()?;
+        security.check_contact(&peer_contact)?;
+
         let dialog = Dialog {
             endpoint: self.endpoint.clone(),
             local_cseq: self.local_cseq.into(),
             local_fromto: self.local_fromto.clone(),
             peer_fromto: response.base_headers.to.clone(),
             local_contact: self.local_contact.clone(),
-            peer_contact: pl::Mutex::new(response.headers.get_named()?),
+            peer_contact: pl::Mutex::new(peer_contact),
             call_id: self.call_id.clone(),
             route_set: pl::Mutex::new(client_route_set(&response.headers)),
-            secure: self.secure,
+            security,
             target_tp_info: Mutex::new(self.target_tp_info.clone()),
             authenticator: self.authenticator.clone(),
         };
 
-        let entry = DialogEntry::new(None);
+        let entry = DialogEntry::new(None, security);
         self.endpoint
             .layer::<DialogLayer>()
             .dialogs

@@ -8,6 +8,7 @@ use crate::invite::{InviteSessionState, InviteUsage};
 use crate::util::random_sequence_number;
 use bytesstr::BytesStr;
 use parking_lot as pl;
+use sip_core::transaction::TsxKey;
 use sip_core::transaction::consts::T1;
 use sip_core::transport::OutgoingResponse;
 use sip_core::{Endpoint, IncomingRequest, Result};
@@ -33,7 +34,7 @@ pub struct Cancelled;
 pub struct InviteAcceptor {
     endpoint: Endpoint,
     inner: Arc<Inner>,
-    cancellable_key: CancellableKey,
+    cancellable_key: TsxKey,
     cancelled_notify: Arc<Notify>,
     cancelled: bool,
     usage_guard: Option<UsageGuard>,
@@ -53,12 +54,6 @@ impl Drop for InviteAcceptor {
             .lock()
             .remove(&self.cancellable_key);
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct CancellableKey {
-    pub cseq: u32,
-    pub branch: BytesStr,
 }
 
 impl InviteAcceptor {
@@ -84,10 +79,7 @@ impl InviteAcceptor {
 
         let dialog_key = dialog.key();
 
-        let cancellable_key = CancellableKey {
-            cseq: invite.base_headers.cseq.cseq,
-            branch: invite.tsx_key.branch().clone(),
-        };
+        let cancellable_key = invite.tsx_key.clone();
         let cancelled_notify = Arc::new(Notify::new());
 
         // Create Inner shared state

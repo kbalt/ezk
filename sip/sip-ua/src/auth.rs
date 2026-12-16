@@ -186,7 +186,7 @@ fn is_authentication_challenge(code: StatusCode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialog::{Dialog, DialogLayer};
+    use crate::dialog::{Dialog, DialogLayer, DialogSecurity};
     use crate::register::Registration;
     use sip_auth::{NoopAuthenticator, NoopAuthenticatorError};
     use sip_core::{IncomingRequest, Layer, MayTake};
@@ -373,7 +373,7 @@ mod tests {
             peer_contact: Mutex::new(Contact::new(NameAddr::uri(peer_uri))),
             call_id: CallID::new("call-id"),
             route_set: Mutex::new(vec![]),
-            secure: false,
+            security: DialogSecurity::Insecure,
             target_tp_info: Default::default(),
             authenticator,
         })

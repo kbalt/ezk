@@ -1,6 +1,8 @@
+use super::DialogSecurity;
 use super::key::DialogKey;
 use parking_lot::Mutex;
 use sip_core::{Endpoint, EndpointBuilder, IncomingRequest, Layer, MayTake, Result};
+use sip_types::header::typed::Contact;
 use sip_types::{Method, StatusCode};
 use slotmap::{DefaultKey, SlotMap};
 use std::cmp::Ordering;
@@ -26,14 +28,16 @@ pub(super) struct DialogEntry {
     backlog: BTreeMap<u32, IncomingRequest>,
     next_peer_cseq: Option<u32>,
     usages: SlotMap<DefaultKey, Arc<dyn Usage>>,
+    security: DialogSecurity,
 }
 
 impl DialogEntry {
-    pub(crate) fn new(peer_cseq: Option<u32>) -> Self {
+    pub(crate) fn new(peer_cseq: Option<u32>, security: DialogSecurity) -> Self {
         Self {
             backlog: Default::default(),
             next_peer_cseq: peer_cseq.map(|peer_cseq| peer_cseq + 1),
             usages: Default::default(),
+            security,
         }
     }
 }
@@ -65,16 +69,38 @@ impl Layer for DialogLayer {
         #[expect(clippy::large_enum_variant)]
         enum Outcome {
             Handle(SlotMap<DefaultKey, Arc<dyn Usage>>, Vec<IncomingRequest>),
-            Reject(IncomingRequest),
+            Reject(IncomingRequest, StatusCode, &'static str),
         }
 
-        let outcome = {
+        let outcome = 'outcome: {
             let mut dialogs = self.dialogs.lock();
 
             let Some(dialog_entry) = dialogs.get_mut(&key) else {
                 // No matching dialog entry found
                 return;
             };
+
+            if !dialog_entry
+                .security
+                .allows_transport(&request.tp_info.transport)
+            {
+                break 'outcome Outcome::Reject(
+                    request.take(),
+                    StatusCode::FORBIDDEN,
+                    "Dialog requires TLS",
+                );
+            }
+
+            if request.line.method != Method::ACK
+                && let Some(Ok(contact)) = request.headers.try_get_named::<Contact>()
+                && dialog_entry.security.check_contact(&contact).is_err()
+            {
+                break 'outcome Outcome::Reject(
+                    request.take(),
+                    StatusCode::BAD_REQUEST,
+                    "Non-SIPS Contact in secure dialog",
+                );
+            }
 
             let request_cseq = request.base_headers.cseq.cseq;
 
@@ -132,7 +158,11 @@ impl Layer for DialogLayer {
                             "dialog backlog rejected message: gap={gap}, backlog_size={}",
                             dialog_entry.backlog.len()
                         );
-                        Outcome::Reject(request.take())
+                        Outcome::Reject(
+                            request.take(),
+                            StatusCode::BAD_REQUEST,
+                            "CSeq gap too large",
+                        )
                     } else {
                         dialog_entry.backlog.insert(request_cseq, request.take());
                         log::debug!(
@@ -147,8 +177,8 @@ impl Layer for DialogLayer {
 
         let (usages, requests) = match outcome {
             Outcome::Handle(usages, requests) => (usages, requests),
-            Outcome::Reject(request) => {
-                self.reject_request(endpoint, request).await;
+            Outcome::Reject(request, code, reason) => {
+                self.reject_request(endpoint, request, code, reason).await;
                 return;
             }
         };
@@ -182,16 +212,18 @@ impl Layer for DialogLayer {
 }
 
 impl DialogLayer {
-    async fn reject_request(&self, endpoint: &Endpoint, mut request: IncomingRequest) {
+    async fn reject_request(
+        &self,
+        endpoint: &Endpoint,
+        mut request: IncomingRequest,
+        code: StatusCode,
+        reason: &'static str,
+    ) {
         if request.line.method == Method::ACK {
             return;
         }
 
-        let response = endpoint.create_response(
-            &request,
-            StatusCode::BAD_REQUEST,
-            Some("CSeq gap too large".into()),
-        );
+        let response = endpoint.create_response(&request, code, Some(reason.into()));
 
         let result = if request.line.method == Method::INVITE {
             let tsx = endpoint.create_server_inv_tsx(&mut request);

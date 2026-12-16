@@ -5,10 +5,11 @@ use bytesstr::BytesStr;
 use parking_lot as pl;
 use sip_auth::NoopAuthenticator;
 use sip_core::transaction::TsxResponse;
-use sip_core::transport::{OutgoingResponse, TargetTransportInfo};
+use sip_core::transport::{OutgoingResponse, TargetTransportInfo, TpHandle};
 use sip_core::{Endpoint, IncomingRequest, Request, Result};
 use sip_types::header::HeaderError;
 use sip_types::header::typed::{CSeq, CallID, Contact, FromTo, MaxForwards, Routing};
+use sip_types::uri::SipUri;
 use sip_types::{Headers, Method, Name, StatusCode};
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::Mutex;
@@ -51,10 +52,8 @@ pub struct Dialog {
     /// Dialog's Route set, must be set with every request
     pub route_set: pl::Mutex<Vec<Routing>>,
 
-    /// Was a secure transport used to construct this dialog
-    /// Requires all future requests to also use secure transports
-    // TODO use this
-    pub secure: bool,
+    /// Transport security the dialog was created with
+    pub security: DialogSecurity,
 
     /// Target of the dialog peer
     pub target_tp_info: Mutex<TargetTransportInfo>,
@@ -79,24 +78,29 @@ impl Dialog {
 
         let route_set: Vec<Routing> = request.headers.get(Name::RECORD_ROUTE).unwrap_or_default();
 
+        // https://www.rfc-editor.org/rfc/rfc3261.html#section-12.1.1
+        let security = DialogSecurity::new(request.tp_info.transport.is_tls(), &request.line.uri);
+
+        let peer_contact = request.headers.get_named()?;
+        security.check_contact(&peer_contact)?;
+
         let mut dialog = Self {
             endpoint,
             local_cseq: random_sequence_number().into(),
             local_fromto: request.base_headers.to.clone(),
             peer_fromto: request.base_headers.from.clone(),
             local_contact,
-            peer_contact: pl::Mutex::new(request.headers.get_named()?),
+            peer_contact: pl::Mutex::new(peer_contact),
             call_id: request.base_headers.call_id.clone(),
             route_set: pl::Mutex::new(route_set),
-            // TODO check how this works exactly
-            secure: request.line.uri.sips,
+            security,
             target_tp_info: Default::default(),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),
         };
 
         dialog.local_fromto.tag = Some(random_string());
 
-        let entry = DialogEntry::new(Some(request.base_headers.cseq.cseq));
+        let entry = DialogEntry::new(Some(request.base_headers.cseq.cseq), security);
         dialog
             .endpoint
             .layer::<DialogLayer>()
@@ -123,7 +127,9 @@ impl Dialog {
     /// Replace the remote target with the Contact in `headers`, if present
     pub fn update_peer_contact(&self, headers: &Headers) -> Result<(), HeaderError> {
         if let Some(contact) = headers.try_get_named::<Contact>() {
-            *self.peer_contact.lock() = contact?;
+            let contact = contact?;
+            self.security.check_contact(&contact)?;
+            *self.peer_contact.lock() = contact;
         }
 
         Ok(())
@@ -248,6 +254,45 @@ impl Drop for Dialog {
     }
 }
 
+/// Transport security a dialog was created with
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogSecurity {
+    /// Created over UDP or TCP
+    Insecure,
+    /// Created over TLS, messages of the dialog must arrive over TLS
+    Tls,
+    /// Created over TLS with a SIPS Request-URI, the peer's Contacts must be SIPS URIs as well
+    Sips,
+}
+
+impl DialogSecurity {
+    /// Security of a dialog created by a request to `request_uri`, which was sent or received over TLS if `tls`
+    fn new(tls: bool, request_uri: &SipUri) -> Self {
+        match (tls, request_uri.sips) {
+            (false, _) => Self::Insecure,
+            (true, false) => Self::Tls,
+            (true, true) => Self::Sips,
+        }
+    }
+
+    /// Returns if a message received over `transport` may belong to the dialog
+    pub fn allows_transport(self, transport: &TpHandle) -> bool {
+        self == Self::Insecure || transport.is_tls()
+    }
+
+    /// Returns an error if `contact` cannot be the remote target of the dialog
+    fn check_contact(self, contact: &Contact) -> Result<(), HeaderError> {
+        if self == Self::Sips && !contact.uri.uri.sips {
+            return Err(HeaderError::malformed_adhoc(
+                Name::CONTACT,
+                "non-SIPS Contact in secure dialog",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,7 +316,7 @@ mod tests {
             peer_contact: pl::Mutex::new(Contact::new(NameAddr::uri(peer_contact_uri))),
             call_id: CallID::new("call-id"),
             route_set: pl::Mutex::new(Vec::new()),
-            secure: false,
+            security: DialogSecurity::Insecure,
             target_tp_info: Mutex::new(TargetTransportInfo::default()),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),
         }
