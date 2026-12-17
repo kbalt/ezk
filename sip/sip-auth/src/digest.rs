@@ -401,9 +401,17 @@ impl DigestAuthenticator {
                 && sent.nonce == challenge.nonce
         });
 
-        // A challenge with another nonce than the request was sent with is treated like
-        // stale=true, many servers change the nonce on every challenge without setting stale
-        if sent_with_nonce && !challenge.stale {
+        // A challenge with the nonce the request was sent with rejects its credentials, also with
+        // stale=true, as it offers no new nonce. Another nonce is treated like stale=true, many
+        // servers change the nonce on every challenge without setting stale
+        if sent_with_nonce {
+            // A response another request already moved to a new nonce is kept
+            self.responses.retain(|response| {
+                response.is_proxy != is_proxy
+                    || response.realm != challenge.realm
+                    || response.nonce != challenge.nonce
+            });
+
             return Err(DigestError::RejectedCredentials);
         }
 
@@ -1250,34 +1258,102 @@ mod test {
         reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
         let request =
             authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-        let first = digest_response(&request, Name::AUTHORIZATION);
-        let first_qop = first.qop_response.unwrap();
 
-        // same nonce with stale=true continues the nonce count
-        reject_request(&mut authenticator, &request, stale_challenge("n1", true)).unwrap();
+        // a new nonce with stale=true starts a new nonce count
+        reject_request(&mut authenticator, &request, stale_challenge("n2", true)).unwrap();
         let request =
             authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
         let retry = digest_response(&request, Name::AUTHORIZATION);
-        assert_eq!(retry.nonce, "n1");
+        assert_eq!(retry.nonce, "n2");
         let retry_qop = retry.qop_response.unwrap();
-        assert_eq!(retry_qop.nc, 2);
-        assert_eq!(retry_qop.cnonce, first_qop.cnonce);
+        assert_eq!(retry_qop.nc, 1);
 
         let ha1 = md5_hex("user123:example.org:password123");
         let ha2 = md5_hex("REGISTER:sip:example.org");
         assert_eq!(
             retry.response,
             md5_hex(&format!(
-                "{ha1}:n1:00000002:{}:auth:{ha2}",
-                first_qop.cnonce
+                "{ha1}:n2:00000001:{}:auth:{ha2}",
+                retry_qop.cnonce
             ))
         );
 
         // a changed nonce without stale=true is answered with the new nonce
-        reject_request(&mut authenticator, &request, stale_challenge("n2", false)).unwrap();
+        reject_request(&mut authenticator, &request, stale_challenge("n3", false)).unwrap();
         let retry = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
-        assert_eq!(retry.nonce, "n2");
+        assert_eq!(retry.nonce, "n3");
         assert_eq!(retry.qop_response.unwrap().nc, 1);
+    }
+
+    #[test]
+    fn stale_challenge_with_the_sent_nonce_is_rejected() {
+        let mut authenticator = test_authenticator();
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        let (realm, cause) = failed_realm(reject_request(
+            &mut authenticator,
+            &request,
+            stale_challenge("n1", true),
+        ));
+        assert_eq!(realm, "example.org");
+        assert!(
+            matches!(cause, DigestError::RejectedCredentials),
+            "{cause:?}"
+        );
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert!(!request.contains(&Name::AUTHORIZATION));
+    }
+
+    #[test]
+    fn rejected_credentials_are_not_sent_with_the_next_request() {
+        let mut authenticator = test_authenticator();
+        authenticator
+            .credentials
+            .add_for_realm("other.org", DigestUser::new("user456", "password456"));
+
+        let headers = challenges(&[
+            (Name::WWW_AUTHENTICATE, stale_challenge("n1", false)),
+            (Name::WWW_AUTHENTICATE, realm_challenge("other.org", "n1")),
+            (Name::PROXY_AUTHENTICATE, stale_challenge("n1", false)),
+        ]);
+        reject_with_headers(&mut authenticator, &headers).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        reject_request(&mut authenticator, &request, stale_challenge("n1", false)).unwrap_err();
+
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(
+            credential_realms(&request, Name::AUTHORIZATION),
+            ["other.org"]
+        );
+        assert_eq!(
+            credential_realms(&request, Name::PROXY_AUTHORIZATION),
+            ["example.org"]
+        );
+    }
+
+    #[test]
+    fn rejection_of_a_replaced_nonce_keeps_the_current_one() {
+        let mut authenticator = test_authenticator();
+
+        reject(&mut authenticator, stale_challenge("n1", false)).unwrap();
+        let request =
+            authorize_headers(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+
+        // another request is challenged with a new nonce while the first one is pending
+        reject(&mut authenticator, stale_challenge("n2", false)).unwrap();
+
+        reject_request(&mut authenticator, &request, stale_challenge("n1", false)).unwrap_err();
+
+        let response = authorize(&mut authenticator, Method::REGISTER, "sip:example.org", &[]);
+        assert_eq!(response.nonce, "n2");
     }
 
     #[test]
