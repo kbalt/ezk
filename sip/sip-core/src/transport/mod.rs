@@ -382,7 +382,28 @@ impl Transports {
                         }
                     }
                     None => {
-                        // server entries without transport type will be handled later, if everything else fails
+                        if let Some(connection) =
+                            find_existing_tls_connection(&servers, &connections)
+                        {
+                            return Ok((
+                                TpHandle {
+                                    transport: Transport::Connection(connection.clone()),
+                                },
+                                server.address,
+                            ));
+                        }
+
+                        if !uri.sips
+                            && let Some(connection) =
+                                find_existing_tcp_connection(&servers, &connections)
+                        {
+                            return Ok((
+                                TpHandle {
+                                    transport: Transport::Connection(connection.clone()),
+                                },
+                                server.address,
+                            ));
+                        }
                     }
                 }
             }
@@ -391,7 +412,38 @@ impl Transports {
         // No active connection found, find the first compatible entry
         for server in &servers {
             match server.transport {
-                Some(resolver::Transport::Udp) | None => {
+                None => {
+                    if uri.sips {
+                        if let Some(transport) =
+                            self.connect_tls(endpoint, uri, server.address).await
+                        {
+                            return Ok((transport, server.address));
+                        }
+                    } else {
+                        {
+                            let udp_sockets = self.udp_sockets.lock();
+                            if let Some(udp) = udp_sockets
+                                .iter()
+                                .find(|s| s.bound.is_ipv4() == server.address.is_ipv4())
+                            {
+                                return Ok((
+                                    TpHandle {
+                                        transport: Transport::Udp(udp.clone()),
+                                    },
+                                    server.address,
+                                ));
+                            }
+                        }
+
+                        match self.connect_tcp(endpoint, server.address).await {
+                            Ok(v) => return Ok((v, server.address)),
+                            Err(err) => {
+                                log::debug!("Failed to connect to {}, {err}", server.address);
+                            }
+                        }
+                    }
+                }
+                Some(resolver::Transport::Udp) => {
                     let udp_sockets = self.udp_sockets.lock();
 
                     if let Some(udp) = udp_sockets
@@ -407,57 +459,16 @@ impl Transports {
                     }
                 }
                 Some(resolver::Transport::Tcp) => {
-                    let stream = match self.connect_tcp(server.address).await {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            log::debug!("Failed to connect to {}, {e}", server.address);
-                            continue;
-                        }
-                    };
-
-                    let local = stream.local_addr()?;
-
-                    let write =
-                        streaming::spawn_receive(endpoint.clone(), stream, local, server.address);
-
-                    return Ok((
-                        TpHandle {
-                            transport: Transport::Connection(write.into()),
-                        },
-                        server.address,
-                    ));
-                }
-                Some(resolver::Transport::TlsOverTcp) => {
-                    #[cfg(feature = "tls-rustls")]
-                    if let Some(connector) = &self.rustls_connector {
-                        match self
-                            .connect_rustls(endpoint, connector, uri, server.address)
-                            .await
-                        {
-                            Ok(v) => return Ok(v),
-                            Err(e) => {
-                                log::debug!(
-                                    "Failed to connect to {} using rustls {e}",
-                                    server.address
-                                );
-                            }
+                    match self.connect_tcp(endpoint, server.address).await {
+                        Ok(transport) => return Ok((transport, server.address)),
+                        Err(err) => {
+                            log::debug!("Failed to connect to {}, {err}", server.address);
                         }
                     }
-
-                    #[cfg(feature = "tls-native-tls")]
-                    if let Some(connector) = &self.native_tls_connector {
-                        match self
-                            .connect_native_tls(endpoint, connector, uri, server.address)
-                            .await
-                        {
-                            Ok(v) => return Ok(v),
-                            Err(e) => {
-                                log::debug!(
-                                    "Failed to connect to {} using native-tls {e}",
-                                    server.address
-                                );
-                            }
-                        }
+                }
+                Some(resolver::Transport::TlsOverTcp) => {
+                    if let Some(transport) = self.connect_tls(endpoint, uri, server.address).await {
+                        return Ok((transport, server.address));
                     }
                 }
             }
@@ -549,25 +560,13 @@ impl Transports {
             }
 
             for server in servers {
-                let stream = match self.connect_tcp(server.address).await {
-                    Ok(stream) => stream,
+                match self.connect_tcp(endpoint, server.address).await {
+                    Ok(transport) => return Ok((transport, server.address)),
                     Err(e) => {
                         log::debug!("Failed to connect to {}, {e}", server.address);
                         continue;
                     }
                 };
-
-                let local = stream.local_addr()?;
-
-                let write =
-                    streaming::spawn_receive(endpoint.clone(), stream, local, server.address);
-
-                return Ok((
-                    TpHandle {
-                        transport: Transport::Connection(write.into()),
-                    },
-                    server.address,
-                ));
             }
 
             Err(io::Error::other(format!("Failed to connect to {uri:?} via TCP")).into())
@@ -589,35 +588,9 @@ impl Transports {
                 }
             }
 
-            #[cfg(any(feature = "tls-rustls", feature = "tls-native-tls"))]
             for server in servers {
-                #[cfg(feature = "tls-rustls")]
-                if let Some(connector) = &self.rustls_connector {
-                    match self
-                        .connect_rustls(endpoint, connector, uri, server.address)
-                        .await
-                    {
-                        Ok(v) => return Ok(v),
-                        Err(e) => {
-                            log::debug!("Failed to connect to {} using rustls {e}", server.address);
-                        }
-                    }
-                }
-
-                #[cfg(feature = "tls-native-tls")]
-                if let Some(connector) = &self.native_tls_connector {
-                    match self
-                        .connect_native_tls(endpoint, connector, uri, server.address)
-                        .await
-                    {
-                        Ok(v) => return Ok(v),
-                        Err(e) => {
-                            log::debug!(
-                                "Failed to connect to {} using native-tls {e}",
-                                server.address
-                            );
-                        }
-                    }
+                if let Some(transport) = self.connect_tls(endpoint, uri, server.address).await {
+                    return Ok((transport, server.address));
                 }
             }
 
@@ -630,6 +603,45 @@ impl Transports {
         }
     }
 
+    async fn connect_tls(
+        &self,
+        endpoint: &Endpoint,
+        uri: &SipUri,
+        address: SocketAddr,
+    ) -> Option<TpHandle> {
+        #[cfg(not(any(feature = "tls-rustls", feature = "tls-native-tls")))]
+        {
+            let _ = endpoint;
+            let _ = uri;
+            let _ = address;
+        }
+
+        #[cfg(feature = "tls-rustls")]
+        if let Some(connector) = &self.rustls_connector {
+            match self.connect_rustls(endpoint, connector, uri, address).await {
+                Ok(v) => return Some(v),
+                Err(e) => {
+                    log::debug!("Failed to connect to {address} using rustls {e}");
+                }
+            }
+        }
+
+        #[cfg(feature = "tls-native-tls")]
+        if let Some(connector) = &self.native_tls_connector {
+            match self
+                .connect_native_tls(endpoint, connector, uri, address)
+                .await
+            {
+                Ok(v) => return Some(v),
+                Err(e) => {
+                    log::debug!("Failed to connect to {address} using native-tls {e}");
+                }
+            }
+        }
+
+        None
+    }
+
     #[cfg(feature = "tls-rustls")]
     async fn connect_rustls(
         &self,
@@ -637,7 +649,7 @@ impl Transports {
         connector: &tokio_rustls::TlsConnector,
         uri: &SipUri,
         address: SocketAddr,
-    ) -> Result<(TpHandle, SocketAddr)> {
+    ) -> Result<TpHandle> {
         use rustls_pki_types::{IpAddr, ServerName};
 
         let server_name = match uri.host_port.host {
@@ -648,19 +660,16 @@ impl Transports {
             Host::IP6(ip) => ServerName::IpAddress(IpAddr::V6(ip.into())),
         };
 
-        let stream = self.connect_tcp(address).await?;
+        let stream = self.make_tcp_stream(address).await?;
         let local = stream.local_addr()?;
 
         let stream = tokio_rustls::TlsStream::Client(connector.connect(server_name, stream).await?);
 
         let write = streaming::spawn_receive(endpoint.clone(), stream, local, address);
 
-        Ok((
-            TpHandle {
-                transport: Transport::Connection(write.into()),
-            },
-            address,
-        ))
+        Ok(TpHandle {
+            transport: Transport::Connection(write.into()),
+        })
     }
 
     #[cfg(feature = "tls-native-tls")]
@@ -670,13 +679,13 @@ impl Transports {
         connector: &tokio_native_tls::TlsConnector,
         uri: &SipUri,
         address: SocketAddr,
-    ) -> Result<(TpHandle, SocketAddr)> {
+    ) -> Result<TpHandle> {
         // Best effort to guess the domain. If the `Host` a valid domain this will work,
         // but sometimes it might be an IP address or invalid domain. In that case this might succeed anyway
         // since the TlsConnector might be configured to not use SNI and/or hostname verification
         let domain = uri.host_port.host.to_string();
 
-        let stream = self.connect_tcp(address).await?;
+        let stream = self.make_tcp_stream(address).await?;
         let local = stream.local_addr()?;
 
         let stream = connector
@@ -686,15 +695,27 @@ impl Transports {
 
         let write = streaming::spawn_receive(endpoint.clone(), stream, local, address);
 
-        Ok((
-            TpHandle {
-                transport: Transport::Connection(write.into()),
-            },
-            address,
-        ))
+        Ok(TpHandle {
+            transport: Transport::Connection(write.into()),
+        })
     }
 
-    async fn connect_tcp(&self, address: SocketAddr) -> Result<TcpStream, io::Error> {
+    async fn connect_tcp(
+        &self,
+        endpoint: &Endpoint,
+        address: SocketAddr,
+    ) -> Result<TpHandle, io::Error> {
+        let stream = self.make_tcp_stream(address).await?;
+        let local = stream.local_addr()?;
+
+        let write = streaming::spawn_receive(endpoint.clone(), stream, local, address);
+
+        Ok(TpHandle {
+            transport: Transport::Connection(write.into()),
+        })
+    }
+
+    async fn make_tcp_stream(&self, address: SocketAddr) -> Result<TcpStream, io::Error> {
         if let Some(bind_addr) = self.tcp_connect_bind_addr {
             let socket = match bind_addr {
                 SocketAddr::V4(..) => TcpSocket::new_v4()?,
