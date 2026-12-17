@@ -84,7 +84,9 @@ impl InviteAcceptor {
 
         // Create Inner shared state
         let tsx = endpoint.create_server_inv_tsx(&mut invite);
+        let terminated = dialog.terminated.clone();
         let inner = Arc::new(Inner {
+            terminated,
             state: Mutex::new(InviteSessionState::UasProvisional {
                 dialog,
                 tsx,

@@ -153,6 +153,31 @@ impl Peer {
             .unwrap();
     }
 
+    /// Send a BYE inside the dialog of `invite`, answered with the To tag `to_tag`
+    pub(crate) async fn send_bye(&self, invite: &str, to_tag: &str) {
+        let contact = header(invite, "Contact");
+        let target = contact.trim_start_matches('<').split('>').next().unwrap();
+        let bye = format!(
+            "BYE {target} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {};branch=z9hG4bK-peer-bye\r\n\
+             Max-Forwards: 70\r\n\
+             From: {};tag={to_tag}\r\n\
+             To: {}\r\n\
+             Call-ID: {}\r\n\
+             CSeq: 1 BYE\r\n\
+             Content-Length: 0\r\n\r\n",
+            self.socket.local_addr().unwrap(),
+            header(invite, "To"),
+            header(invite, "From"),
+            header(invite, "Call-ID"),
+        );
+
+        self.socket
+            .send_to(bye.as_bytes(), self.client.unwrap())
+            .await
+            .unwrap();
+    }
+
     pub(crate) fn assert_ack(&self, ack: &str, invite: &str, to_tag: &str) {
         assert!(ack.starts_with("ACK "), "{ack}");
         assert_eq!(uri(ack), self.uri());

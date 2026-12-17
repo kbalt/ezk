@@ -13,6 +13,7 @@ use sip_types::{Method, Name, StatusCode};
 use std::collections::HashMap;
 use std::mem::replace;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::time::timeout;
@@ -34,6 +35,9 @@ struct AwaitedAck {
 #[derive(Debug)]
 struct Inner {
     state: Mutex<InviteSessionState>,
+
+    /// Shared with the dialog, set once the invite usage has ended
+    terminated: Arc<AtomicBool>,
 
     peer_supports_timer: bool,
     peer_supports_100rel: bool,
@@ -67,6 +71,14 @@ enum InviteSessionState {
     /// The session has received a BYE request and thus can no
     /// longer receive any events
     Terminated,
+}
+
+impl Inner {
+    async fn set_terminated(&self) -> InviteSessionState {
+        let mut state = self.state.lock().await;
+        self.terminated.store(true, Ordering::SeqCst);
+        state.set_terminated()
+    }
 }
 
 impl InviteSessionState {
@@ -239,7 +251,7 @@ impl Usage for InviteUsage {
                 }
             }
             Method::BYE => {
-                let state = self.inner.state.lock().await.set_terminated();
+                let state = self.inner.set_terminated().await;
 
                 match state {
                     InviteSessionState::UasProvisional {
@@ -342,7 +354,7 @@ impl InviteUsage {
 /// Create the ACK of a 2xx response to `invite`
 pub async fn create_ack(dialog: &Dialog, invite: &Request) -> Result<OutgoingRequest> {
     let cseq = invite.headers.get_named::<CSeq>()?;
-    let mut ack = dialog.create_request(Method::ACK, Some(cseq.cseq));
+    let mut ack = dialog.create_request_with_cseq(Method::ACK, cseq.cseq);
 
     // https://www.rfc-editor.org/rfc/rfc3261.html#section-13.2.2.4
     for name in [Name::AUTHORIZATION, Name::PROXY_AUTHORIZATION] {

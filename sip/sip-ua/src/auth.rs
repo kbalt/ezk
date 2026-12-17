@@ -190,9 +190,9 @@ mod tests {
     use crate::register::Registration;
     use sip_auth::{NoopAuthenticator, NoopAuthenticatorError};
     use sip_core::{IncomingRequest, Layer, MayTake};
+    use sip_types::Name;
     use sip_types::header::typed::{CallID, Contact, FromTo};
     use sip_types::uri::{NameAddr, SipUri};
-    use sip_types::{Method, Name};
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::pin::pin;
@@ -376,6 +376,7 @@ mod tests {
             security: DialogSecurity::Insecure,
             target_tp_info: Default::default(),
             authenticator,
+            terminated: Default::default(),
         })
     }
 
@@ -395,9 +396,7 @@ mod tests {
             let (_peer, peer_uri, mut received) = start_peer(responses).await?;
             let dialog = dialog(peer_uri, authenticator).await?;
 
-            let result = dialog
-                .send_request(|| dialog.create_request(Method::BYE, None))
-                .await;
+            let result = dialog.send_request(|| Ok(dialog.create_bye())).await;
 
             Ok((result, drain(&mut received)))
         })
@@ -566,7 +565,7 @@ mod tests {
 
             let mut send = pin!(dialog.send_request(|| {
                 created.set(created.get() + 1);
-                dialog.create_request(Method::BYE, None)
+                Ok::<_, AuthError<AuthenticatorError>>(dialog.create_bye())
             }));
 
             assert!(timeout(Duration::from_millis(50), &mut send).await.is_err());

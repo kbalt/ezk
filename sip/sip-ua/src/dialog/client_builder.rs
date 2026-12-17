@@ -107,6 +107,7 @@ impl ClientDialogBuilder {
             security,
             target_tp_info: Mutex::new(self.target_tp_info.clone()),
             authenticator: self.authenticator.clone(),
+            terminated: Default::default(),
         };
 
         let entry = DialogEntry::new(None, security);

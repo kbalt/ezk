@@ -1,7 +1,7 @@
 use super::timer::SessionTimer;
 use super::{Inner, InviteSessionState};
 use crate::auth::{AuthError, AuthenticatorError, RequestAuth};
-use crate::dialog::{Dialog, UsageGuard};
+use crate::dialog::{Dialog, DialogTerminated, UsageGuard};
 use crate::invite::AwaitedAck;
 use sip_core::transaction::consts::T4;
 use sip_core::transaction::{ClientInvTsx, ServerInvTsx, TsxResponse};
@@ -10,6 +10,7 @@ use sip_core::{Endpoint, IncomingRequest, Result};
 use sip_types::header::typed::Refresher;
 use sip_types::{CodeKind, Method, StatusCode};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::select;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
@@ -50,6 +51,8 @@ pub enum SessionRefreshError {
     TooManyRejections,
     #[error("Unexpected status code {0:?}")]
     UnexpectedStatus(StatusCode),
+    #[error(transparent)]
+    Terminated(#[from] DialogTerminated),
 }
 
 impl From<AuthError<AuthenticatorError>> for SessionRefreshError {
@@ -139,7 +142,7 @@ impl InviteSession {
     pub async fn terminate(
         &mut self,
     ) -> Result<Option<TsxResponse>, AuthError<AuthenticatorError>> {
-        let state = self.inner.state.lock().await.set_terminated();
+        let state = self.inner.set_terminated().await;
 
         // https://www.rfc-editor.org/rfc/rfc3261.html#section-15.1.1
         if !matches!(state, InviteSessionState::Established { .. }) {
@@ -148,7 +151,7 @@ impl InviteSession {
 
         let response = self
             .dialog
-            .send_request(|| self.dialog.create_request(Method::BYE, None))
+            .send_request(|| Ok::<_, AuthError<AuthenticatorError>>(self.dialog.create_bye()))
             .await?;
 
         let sent_over_udp = response.tp_info.transport.is_udp();
@@ -247,7 +250,7 @@ impl InviteSession {
             let mut transaction = {
                 let mut target_tp_info = self.dialog.target_tp_info.lock().await;
 
-                let mut invite = self.dialog.create_request(Method::INVITE, None);
+                let mut invite = self.dialog.create_request(Method::INVITE)?;
                 self.session_timer.populate_refresh(&mut invite);
 
                 auth.authorize(&mut authenticator, &mut invite);
@@ -306,6 +309,12 @@ impl InviteSession {
         response: OutgoingResponse,
     ) -> Result<IncomingRequest> {
         event.respond_success(self, response).await
+    }
+}
+
+impl Drop for InviteSession {
+    fn drop(&mut self) {
+        self.dialog.terminated.store(true, Ordering::SeqCst);
     }
 }
 

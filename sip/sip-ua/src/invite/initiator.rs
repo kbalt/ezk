@@ -6,7 +6,7 @@ use super::session::{InviteSession, Role};
 use super::timer::InitiatorTimerConfig;
 use super::{Inner, InviteSessionState, InviteUsage};
 use crate::auth::{AuthError, AuthenticatorError, SharedAuthenticator};
-use crate::dialog::{ClientDialogBuilder, Dialog};
+use crate::dialog::{ClientDialogBuilder, Dialog, DialogTerminated};
 use bytesstr::BytesStr;
 use parking_lot as pl;
 use sip_core::transaction::{ClientInvTsx, TsxResponse};
@@ -45,6 +45,8 @@ pub enum PrackError {
     TooManyRejections,
     #[error("Unexpected status code {0:?}")]
     UnexpectedStatus(StatusCode),
+    #[error(transparent)]
+    Terminated(#[from] DialogTerminated),
 }
 
 impl From<AuthError<AuthenticatorError>> for PrackError {
@@ -397,6 +399,7 @@ impl InviteInitiator {
 
         let inner = Arc::new(Inner {
             state: Mutex::new(InviteSessionState::Established { evt_sink }),
+            terminated: dialog.terminated.clone(),
             peer_supports_timer,
             peer_supports_100rel,
             awaited_ack: pl::Mutex::new(None),
@@ -428,7 +431,7 @@ async fn send_prack(
     rseq: &RSeq,
 ) -> Result<(), PrackError> {
     let prack_response = dialog
-        .send_request(|| create_prack(dialog, response, rseq.0))
+        .send_request(|| Ok::<_, PrackError>(create_prack(dialog, response, rseq.0)?))
         .await?;
 
     match prack_response.line.code.kind() {
@@ -499,6 +502,7 @@ impl Early {
 
         let inner = Arc::new(Inner {
             state: Mutex::new(InviteSessionState::Established { evt_sink }),
+            terminated: dialog.terminated.clone(),
             peer_supports_timer,
             peer_supports_100rel,
             awaited_ack: pl::Mutex::new(None),

@@ -1,5 +1,6 @@
 use crate::MediaBackend;
 use crate::auth::{AuthError, AuthenticatorError};
+use crate::dialog::DialogTerminated;
 use crate::invite::session::{
     InviteSession, InviteSessionEvent, ReInviteReceived, SessionRefreshError,
 };
@@ -58,6 +59,8 @@ pub enum ReferError {
     TooManyRejections,
     #[error("REFER request got non-success status code: {0:?}")]
     Unsuccessful(StatusCode),
+    #[error(transparent)]
+    Terminated(#[from] DialogTerminated),
 }
 
 impl From<AuthError<AuthenticatorError>> for ReferError {
@@ -157,7 +160,11 @@ impl<M: MediaBackend> Call<M> {
             InviteSessionEvent::RefreshNeeded => {
                 let refresh = pin!(invite_session.refresh());
 
-                run_media_and_future(&mut self.backlog, &mut self.media, refresh).await?;
+                match run_media_and_future(&mut self.backlog, &mut self.media, refresh).await {
+                    // The next run() reports the end of the call
+                    Ok(()) | Err(CallError::RefreshFailed(SessionRefreshError::Terminated(_))) => {}
+                    Err(e) => return Err(e),
+                }
             }
             InviteSessionEvent::Notify(notify) => {
                 self.handle_notify(notify).await;
@@ -305,12 +312,12 @@ impl<M: MediaBackend> Call<M> {
 
         let response = dialog
             .send_request(|| {
-                let mut refer = dialog.create_request(Method::REFER, None);
+                let mut refer = dialog.create_request(Method::REFER)?;
                 refer.headers.insert_named(&ReferTo {
                     uri: uri.clone(),
                     params: Params::default(),
                 });
-                refer
+                Ok::<_, ReferError>(refer)
             })
             .await?;
 

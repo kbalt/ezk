@@ -167,8 +167,11 @@ impl Peer {
     }
 
     async fn send_bye(&self) -> Result<TsxResponse, sip_core::Error> {
-        let bye = self.dialog.create_request(Method::BYE, None);
         let mut target = self.dialog.target_tp_info.lock().await;
+        let bye = self
+            .dialog
+            .create_request(Method::BYE)
+            .expect("the peer's dialog has no invite usage");
         let mut transaction = self.endpoint.send_request(bye, &mut target).await?;
         drop(target);
         transaction.receive_final().await

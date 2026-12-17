@@ -3,13 +3,13 @@
 use ezk_sip_ua::{
     InboundCall, MediaBackend, OutboundCall,
     auth::{AuthError, SharedAuthenticator},
-    dialog::{Dialog, DialogLayer},
+    dialog::{Dialog, DialogLayer, DialogTerminated},
     invite::{
         InviteLayer,
         acceptor::InviteAcceptor,
         create_ack,
         initiator::{InviteInitiator, Response},
-        session::InviteSession,
+        session::{InviteSession, SessionRefreshError},
     },
 };
 use sdp_types::SessionDescription;
@@ -21,7 +21,10 @@ use sip_types::{
     uri::{NameAddr, SipUri},
 };
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -496,6 +499,276 @@ async fn bye_challenged_again_by_the_skipped_realm_fails() -> TestResult {
     .await?
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_is_created_after_terminate() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+        terminate_answered(&mut session, &mut peer).await?;
+
+        assert!(session.dialog.is_terminated());
+        let error = send_info(&session.dialog)
+            .await
+            .expect_err("INFO after the BYE");
+        assert!(
+            error.downcast_ref::<DialogTerminated>().is_some(),
+            "{error:?}"
+        );
+        assert_no_request(&mut peer).await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_challenged_before_terminate_is_not_sent_again() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+        let dialog = session.dialog.clone();
+        let (info_received, info_received_rx) = oneshot::channel();
+
+        let peer_side = async {
+            let mut info = peer.recv(Method::INFO).await;
+            let info_transaction = peer.endpoint.create_server_tsx(&mut info);
+            let _ = info_received.send(());
+
+            let bye = peer.recv(Method::BYE).await;
+            accept(&peer.endpoint, bye).await?;
+
+            let mut response = peer.endpoint.create_response(
+                &info,
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                None,
+            );
+            response
+                .msg
+                .headers
+                .insert(Name::PROXY_AUTHENTICATE, challenge("nonce-1"));
+            info_transaction.respond(response).await?;
+            TestResult::Ok(())
+        };
+
+        let local_side = async {
+            info_received_rx.await?;
+            TestResult::Ok(session.terminate().await?)
+        };
+
+        let (info_result, terminate_result, peer_result) =
+            tokio::join!(send_info(&dialog), local_side, peer_side);
+        peer_result?;
+        terminate_result?;
+        let error = info_result.expect_err("INFO challenged after the BYE");
+        assert!(
+            error.downcast_ref::<DialogTerminated>().is_some(),
+            "{error:?}"
+        );
+        assert_no_request(&mut peer).await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_refused_after_terminate_takes_no_cseq() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+        let dialog = session.dialog.clone();
+        let (bye_received, bye_received_rx) = oneshot::channel();
+        let (info_refused, info_refused_rx) = oneshot::channel();
+
+        let peer_side = async {
+            let bye = peer.recv(Method::BYE).await;
+            let cseq = bye.base_headers.cseq.cseq;
+            let _ = bye_received.send(());
+            info_refused_rx.await?;
+            reject(&peer.endpoint, bye, "nonce-1").await?;
+
+            let bye = peer.recv(Method::BYE).await;
+            assert_eq!(bye.base_headers.cseq.cseq, cseq + 1);
+            assert_credentials(&bye, "nonce-1", 1);
+            accept(&peer.endpoint, bye).await
+        };
+
+        let info_side = async {
+            bye_received_rx.await?;
+            let error = send_info(&dialog).await.expect_err("INFO after the BYE");
+            assert!(
+                error.downcast_ref::<DialogTerminated>().is_some(),
+                "{error:?}"
+            );
+            let _ = info_refused.send(());
+            TestResult::Ok(())
+        };
+
+        let (terminate_result, info_result, peer_result) =
+            tokio::join!(session.terminate(), info_side, peer_side);
+        peer_result?;
+        info_result?;
+        assert_eq!(
+            terminate_result?.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_is_created_after_an_answered_incoming_bye() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (session, mut peer) = establish_call(SharedAuthenticator::new(authenticator())).await?;
+        assert_eq!(peer.send_bye().await?.line.code, StatusCode::OK);
+
+        assert!(session.dialog.is_terminated());
+        let error = send_info(&session.dialog)
+            .await
+            .expect_err("INFO after the BYE");
+        assert!(
+            error.downcast_ref::<DialogTerminated>().is_some(),
+            "{error:?}"
+        );
+        assert_no_request(&mut peer).await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_of_an_accepted_call_is_created_after_an_incoming_bye() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (sender, mut invites) = mpsc::unbounded_channel();
+        let (local, local_uri) =
+            endpoint("alice", Some(CaptureRequests::initial_invites(sender))).await?;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let (peer, peer_uri) = endpoint("bob", Some(CaptureRequests::all(sender))).await?;
+
+        let peer_side = async {
+            let contact = Contact::new(NameAddr::uri(peer_uri.clone()));
+            let mut initiator = InviteInitiator::new(
+                peer.clone(),
+                NameAddr::uri(peer_uri.clone()),
+                contact,
+                local_uri.clone(),
+            );
+            let invite = initiator.create_invite();
+            initiator.send_invite(invite).await?;
+            let (session, _) = receive_session(&mut initiator).await?;
+            let invite = &initiator
+                .transaction()
+                .expect("INVITE was sent")
+                .request()
+                .msg;
+            let mut ack = create_ack(&session.dialog, invite).await?;
+            peer.send_outgoing_request(&mut ack).await?;
+            TestResult::Ok(session)
+        };
+
+        let local_side = async {
+            let invite = invites.recv().await.expect("expected INVITE");
+            let contact = Contact::new(NameAddr::uri(local_uri.clone()));
+            let dialog = Dialog::new_server(local.clone(), &invite, contact)?;
+            let acceptor = InviteAcceptor::new(dialog, invite);
+            let response = acceptor.create_response(StatusCode::OK, None).await?;
+            let (session, _ack) = acceptor.respond_success(response).await?;
+            TestResult::Ok(session)
+        };
+
+        let (session, mut peer_session) = tokio::try_join!(local_side, peer_side)?;
+        let response = peer_session.terminate().await?;
+        assert_eq!(
+            response.map(|response| response.line.code),
+            Some(StatusCode::OK)
+        );
+
+        assert!(session.dialog.is_terminated());
+        let error = send_info(&session.dialog)
+            .await
+            .expect_err("INFO after the BYE");
+        assert!(
+            error.downcast_ref::<DialogTerminated>().is_some(),
+            "{error:?}"
+        );
+        let request = timeout(Duration::from_millis(300), requests.recv()).await;
+        assert!(request.is_err(), "{request:?}");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_is_created_after_the_session_is_dropped() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (session, mut peer) = establish_call(SharedAuthenticator::new(authenticator())).await?;
+        let dialog = session.dialog.clone();
+        drop(session);
+
+        assert!(dialog.is_terminated());
+        let error = send_info(&dialog).await.expect_err("INFO after the drop");
+        assert!(
+            error.downcast_ref::<DialogTerminated>().is_some(),
+            "{error:?}"
+        );
+        assert_no_request(&mut peer).await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_challenged_before_an_incoming_bye_is_not_sent_again() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+
+        let peer_side = async {
+            let invite = peer.recv(Method::INVITE).await;
+            assert_eq!(peer.send_bye().await?.line.code, StatusCode::OK);
+            reject(&peer.endpoint, invite, "nonce-1").await
+        };
+
+        let (result, peer_result) = tokio::join!(session.refresh(), peer_side);
+        peer_result?;
+        assert!(
+            matches!(result, Err(SessionRefreshError::Terminated(_))),
+            "{result:?}"
+        );
+        assert_no_request(&mut peer).await;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_answered_after_an_incoming_bye_is_acknowledged() -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        let (mut session, mut peer) =
+            establish_call(SharedAuthenticator::new(authenticator())).await?;
+
+        let peer_side = async {
+            let mut invite = peer.recv(Method::INVITE).await;
+            assert_eq!(peer.send_bye().await?.line.code, StatusCode::OK);
+            let response = peer.dialog.create_response(&invite, StatusCode::OK, None)?;
+            let _accepted = peer
+                .endpoint
+                .create_server_inv_tsx(&mut invite)
+                .respond_success(response)
+                .await?;
+
+            let ack = peer.recv(Method::ACK).await;
+            assert_eq!(ack.base_headers.cseq.cseq, invite.base_headers.cseq.cseq);
+            TestResult::Ok(())
+        };
+
+        let (result, peer_result) = tokio::join!(session.refresh(), peer_side);
+        peer_result?;
+        result?;
+        Ok(())
+    })
+    .await?
+}
+
 fn challenge(nonce: &str) -> String {
     format!("Digest realm=\"{REALM}\", nonce=\"{nonce}\", algorithm=MD5, qop=\"auth\"")
 }
@@ -687,13 +960,42 @@ impl Peer {
         recv(&mut self.requests, method).await
     }
 
-    async fn send_bye(&self) -> Result<TsxResponse, sip_core::Error> {
-        let bye = self.dialog.create_request(Method::BYE, None);
+    async fn send_bye(&self) -> TestResult<TsxResponse> {
         let mut target = self.dialog.target_tp_info.lock().await;
+        let bye = self.dialog.create_request(Method::BYE)?;
         let mut transaction = self.endpoint.send_request(bye, &mut target).await?;
         drop(target);
-        transaction.receive_final().await
+        Ok(transaction.receive_final().await?)
     }
+}
+
+/// Sends an INFO inside `dialog` and returns its final response
+async fn send_info(dialog: &Dialog) -> TestResult<TsxResponse> {
+    dialog
+        .send_request(|| TestResult::Ok(dialog.create_request(Method::INFO)?))
+        .await
+}
+
+/// Terminates `session`, the peer answers the BYE with 200
+async fn terminate_answered(session: &mut InviteSession, peer: &mut Peer) -> TestResult {
+    let peer_side = async {
+        let bye = peer.recv(Method::BYE).await;
+        accept(&peer.endpoint, bye).await
+    };
+
+    let (result, peer_result) = tokio::join!(session.terminate(), peer_side);
+    peer_result?;
+    assert_eq!(
+        result?.map(|response| response.line.code),
+        Some(StatusCode::OK)
+    );
+    Ok(())
+}
+
+/// Asserts that the peer receives no further request
+async fn assert_no_request(peer: &mut Peer) {
+    let request = timeout(Duration::from_millis(300), peer.requests.recv()).await;
+    assert!(request.is_err(), "{request:?}");
 }
 
 async fn endpoint(user: &str, capture: Option<CaptureRequests>) -> TestResult<(Endpoint, SipUri)> {

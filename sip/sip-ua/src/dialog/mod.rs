@@ -11,7 +11,8 @@ use sip_types::header::HeaderError;
 use sip_types::header::typed::{CSeq, CallID, Contact, FromTo, MaxForwards, Routing};
 use sip_types::uri::SipUri;
 use sip_types::{Headers, Method, Name, StatusCode};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
 mod client_builder;
@@ -27,7 +28,7 @@ pub struct Dialog {
     pub endpoint: Endpoint,
 
     /// Local CSeq number, increments with every request constructed using this dialog
-    pub local_cseq: AtomicU32,
+    pub(crate) local_cseq: AtomicU32,
 
     /// From header used to construct requests inside the dialog
     ///
@@ -60,7 +61,15 @@ pub struct Dialog {
 
     /// Authenticator of the requests sent inside the dialog
     pub authenticator: SharedAuthenticator,
+
+    /// Set once the invite usage of the dialog has ended
+    pub(crate) terminated: Arc<AtomicBool>,
 }
+
+/// The invite usage of the dialog has ended
+#[derive(Debug, thiserror::Error)]
+#[error("the invite usage of the dialog has ended")]
+pub struct DialogTerminated;
 
 impl Dialog {
     /// Create a dialog from an incoming request (may be early)
@@ -96,6 +105,7 @@ impl Dialog {
             security,
             target_tp_info: Default::default(),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),
+            terminated: Default::default(),
         };
 
         dialog.local_fromto.tag = Some(random_string());
@@ -140,16 +150,33 @@ impl Dialog {
         *self.route_set.lock() = client_builder::client_route_set(headers);
     }
 
-    pub fn create_request(&self, method: Method, cseq: Option<u32>) -> Request {
-        let mut request = Request::new(method.clone(), self.peer_contact.lock().uri.uri.clone());
+    /// Returns true once the invite usage of the dialog has ended
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
+    }
 
-        let cseq = match cseq {
-            Some(cseq) => cseq,
-            None => {
-                let cseq = self.local_cseq.fetch_add(1, Ordering::Relaxed);
-                cseq.wrapping_add(1)
-            }
-        };
+    /// Create a request with the next CSeq number, create and send it while `target_tp_info` is locked
+    pub fn create_request(&self, method: Method) -> Result<Request, DialogTerminated> {
+        if self.is_terminated() {
+            return Err(DialogTerminated);
+        }
+
+        Ok(self.create_request_with_cseq(method, self.next_cseq()))
+    }
+
+    /// Create the BYE that ends the invite usage
+    pub(crate) fn create_bye(&self) -> Request {
+        self.create_request_with_cseq(Method::BYE, self.next_cseq())
+    }
+
+    fn next_cseq(&self) -> u32 {
+        self.local_cseq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn create_request_with_cseq(&self, method: Method, cseq: u32) -> Request {
+        let mut request = Request::new(method.clone(), self.peer_contact.lock().uri.uri.clone());
 
         let cseq = CSeq::new(cseq, method.clone());
 
@@ -173,10 +200,13 @@ impl Dialog {
     }
 
     /// Send a non-INVITE request and return its final response, rejections are answered using the dialog's authenticator
-    pub async fn send_request(
+    pub async fn send_request<E>(
         &self,
-        mut create_request: impl FnMut() -> Request,
-    ) -> Result<TsxResponse, AuthError<AuthenticatorError>> {
+        mut create_request: impl FnMut() -> Result<Request, E>,
+    ) -> Result<TsxResponse, E>
+    where
+        E: From<AuthError<AuthenticatorError>>,
+    {
         let mut authenticator = self.authenticator.clone();
         let mut auth = RequestAuth::default();
 
@@ -184,16 +214,17 @@ impl Dialog {
             let mut transaction = {
                 let mut target_tp_info = self.target_tp_info.lock().await;
 
-                let mut request = create_request();
+                let mut request = create_request()?;
 
                 auth.authorize(&mut authenticator, &mut request);
 
                 self.endpoint
                     .send_request(request, &mut target_tp_info)
-                    .await?
+                    .await
+                    .map_err(AuthError::from)?
             };
 
-            let response = transaction.receive_final().await?;
+            let response = transaction.receive_final().await.map_err(AuthError::from)?;
 
             if !auth.handle_response(&mut authenticator, &transaction.request().msg, &response)? {
                 return Ok(response);
@@ -319,6 +350,7 @@ mod tests {
             security: DialogSecurity::Insecure,
             target_tp_info: Mutex::new(TargetTransportInfo::default()),
             authenticator: SharedAuthenticator::new(NoopAuthenticator),
+            terminated: Default::default(),
         }
     }
 
@@ -326,7 +358,7 @@ mod tests {
     fn refer_request_contains_local_contact() {
         let dialog = test_dialog();
 
-        let request = dialog.create_request(Method::REFER, None);
+        let request = dialog.create_request(Method::REFER).unwrap();
 
         assert!(request.headers.contains(&Name::CONTACT));
     }
@@ -335,7 +367,7 @@ mod tests {
     fn bye_request_does_not_contain_local_contact() {
         let dialog = test_dialog();
 
-        let request = dialog.create_request(Method::BYE, None);
+        let request = dialog.create_bye();
 
         assert!(!request.headers.contains(&Name::CONTACT));
     }

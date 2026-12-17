@@ -1,5 +1,5 @@
 use super::InviteUsage;
-use crate::dialog::Dialog;
+use crate::dialog::{Dialog, DialogTerminated};
 use sip_core::transaction::TsxResponse;
 use sip_core::{Endpoint, IncomingRequest, MayTake, Request, Result};
 use sip_types::header::typed::{RAck, RSeq, Require};
@@ -62,8 +62,12 @@ pub fn get_rseq(response: &TsxResponse) -> Option<RSeq> {
     None
 }
 
-pub fn create_prack(dialog: &Dialog, response: &TsxResponse, rack: u32) -> Request {
-    let mut request = dialog.create_request(Method::PRACK, None);
+pub fn create_prack(
+    dialog: &Dialog,
+    response: &TsxResponse,
+    rack: u32,
+) -> Result<Request, DialogTerminated> {
+    let mut request = dialog.create_request(Method::PRACK)?;
 
     request.headers.insert_named(&RAck {
         rack,
@@ -71,5 +75,5 @@ pub fn create_prack(dialog: &Dialog, response: &TsxResponse, rack: u32) -> Reque
         method: Method::INVITE,
     });
 
-    request
+    Ok(request)
 }
