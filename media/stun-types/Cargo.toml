@@ -1,6 +1,6 @@
 [package]
 name = "ezk-stun-types"
-version = "0.3.0"
+version = "0.4.0"
 description = "STUN/TURN message types"
 categories = ["network-programming"]
 keywords = ["stun", "turn"]
