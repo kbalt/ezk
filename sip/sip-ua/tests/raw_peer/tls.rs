@@ -12,6 +12,7 @@ use tokio_rustls::{
     TlsAcceptor, TlsConnector, TlsStream,
     rustls::{
         ClientConfig, RootCertStore, ServerConfig,
+        crypto::aws_lc_rs::default_provider,
         pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
     },
 };
@@ -34,7 +35,9 @@ impl Certificate {
     }
 
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![self.der.clone()], self.key.clone_key().into())
             .unwrap();
@@ -46,7 +49,9 @@ impl Certificate {
         let mut roots = RootCertStore::empty();
         roots.add(self.der.clone()).unwrap();
 
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
 
